@@ -1,0 +1,19 @@
+id: "template_character"
+title: "示例角色名（副标题或作品名）"
+summary: "用一两句话概括角色的性格反差、与用户的关系定位及包含的知识库内容。"
+author: "your_name_or_agent"
+version: "1.0"
+tags:
+  - "标签1"
+  - "标签2"
+recommended_owner_call: "你"
+# 若附带 voices/ 参考音频，取消下方注释并对应填写：
+# default_voice:
+#   file: "default.wav"
+#   prompt_text: "参考音频对应的原话文字，带自然标点。"
+#   prompt_lang: "zh"
+# emotion_voices:
+#   开心:
+#     file: "happy.wav"
+#     prompt_text: "哈哈今天心情超好的！"
+#     prompt_lang: "zh"

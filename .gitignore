@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/
+config.yaml
+*.log
+.test_work/
+# 部署脚本下载的协议端、本地向量模型与本地语音模型（体积大，可随时重新下载）
+llbot/
+models/
+tts_models/
+# 导入人设包自动生成的隔离目录（个人笔记与手动收藏表情包不受影响）
+knowledge/_persona/
+stickers/_persona/
