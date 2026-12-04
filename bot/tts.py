@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import re
+import struct
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -49,6 +50,23 @@ def user_requested_voice(user_text: str) -> bool:
     return _VOICE_REQUEST_RE.search(user_text) is not None
 
 
+def _fix_streaming_wav_header(data: bytes) -> bytes:
+    """修复流式 WAV 头部中的 0xFFFFFFFF / 0 占位长度，避免转码器（FFmpeg/SILK）判定文件损坏。"""
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return data
+    riff_size = struct.unpack("<I", data[4:8])[0]
+    data_pos = data.find(b"data", 12)
+    if data_pos == -1 or data_pos + 8 > len(data):
+        return data
+    data_size = struct.unpack("<I", data[data_pos + 4 : data_pos + 8])[0]
+    if riff_size not in (0, 0xFFFFFFFF) and data_size not in (0, 0xFFFFFFFF):
+        return data
+    buf = bytearray(data)
+    buf[4:8] = struct.pack("<I", len(data) - 8)
+    buf[data_pos + 4 : data_pos + 8] = struct.pack("<I", len(data) - (data_pos + 8))
+    return bytes(buf)
+
+
 def prepare_speech_text(text: str) -> str:
     """把聊天文本整理为适合语音合成的自然口语文本。"""
     cleaned = _URL_RE.sub("", text)
@@ -71,10 +89,11 @@ def prepare_speech_text(text: str) -> str:
 
 
 class TTSClient:
-    """本地开源 TTS 客户端：支持 GPT-SoVITS、Fish-Speech 与 OpenAI 兼容语音接口。"""
+    """TTS 客户端：支持 DeepSeek 官方 TTS、GPT-SoVITS、Fish-Speech 与 OpenAI 兼容语音接口。"""
 
-    def __init__(self, config: TTSConfig) -> None:
+    def __init__(self, config: TTSConfig, fallback_api_key: str = "") -> None:
         self.config = config
+        self._fallback_api_key = fallback_api_key
 
     async def close(self) -> None:
         return None
@@ -94,8 +113,9 @@ class TTSClient:
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        api_key = self.config.api_key or (self._fallback_api_key if self.config.provider == "deepseek" else "")
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
     async def synthesize(self, text: str, emotion: str | None = None) -> bytes:
@@ -106,6 +126,8 @@ class TTSClient:
 
         ref = self._resolve_reference(emotion)
         provider = self.config.provider
+        if provider == "deepseek":
+            return await self._synthesize_deepseek(speech_text, ref)
         if provider == "gpt_sovits":
             return await self._synthesize_gpt_sovits(speech_text, ref)
         if provider == "fish_speech":
@@ -139,10 +161,29 @@ class TTSClient:
             raise RuntimeError(f"TTS 服务未返回音频数据 ({content_type}): {preview}")
         if not data:
             raise RuntimeError(f"TTS 服务返回空音频 ({url})")
-        return data
+        return _fix_streaming_wav_header(data)
 
     async def _post_audio(self, url: str, payload: dict[str, Any]) -> bytes:
         return await asyncio.to_thread(self._post_audio_sync, url, payload)
+
+    async def _synthesize_deepseek(self, text: str, ref: TTSReference | None) -> bytes:
+        base = self.config.base_url.rstrip("/")
+        if base.endswith("/tools/tts"):
+            url = base
+        elif base.endswith("/v1"):
+            url = f"{base}/tools/tts"
+        else:
+            url = f"{base}/v1/tools/tts"
+        voice_id = (ref.voice if ref and ref.voice else self.config.voice).strip().lower()
+        if voice_id not in ("stella", "tide"):
+            voice_id = "stella"
+        payload: dict[str, Any] = {
+            "text": text,
+            "voice_id": voice_id,
+            "format": "wav",
+            "filter_markdown": True,
+        }
+        return await self._post_audio(url, payload)
 
     async def _synthesize_gpt_sovits(self, text: str, ref: TTSReference | None) -> bytes:
         base = self.config.base_url.rstrip("/")
@@ -207,7 +248,7 @@ class TTSClient:
         return await self._post_audio(url, payload)
 
 
-def build_tts_client(config: TTSConfig) -> TTSClient | None:
+def build_tts_client(config: TTSConfig, fallback_api_key: str = "") -> TTSClient | None:
     if not config.enabled:
         return None
-    return TTSClient(config)
+    return TTSClient(config, fallback_api_key=fallback_api_key)
