@@ -4,10 +4,11 @@
 
     python deploy.py            # 按菜单选择
     python deploy.py setup      # 最小部署
-    python deploy.py run        # 启动机器人与协议端
+    python deploy.py run        # 启动机器人与协议端（启动前自动检查更新）
     python deploy.py doctor     # 检查环境
+    python deploy.py update     # 手动检查并更新到 GitHub 最新版本
 
-脚本不会覆盖已有的 config.yaml 里已填好的值；某项已经配置好时会跳过并说明。
+脚本只询问最基本配置，其余参数使用默认值（可稍后直接改 config.yaml）。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import errno
 import http.client
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -33,6 +35,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from bot.run_status import STATUS_ENV, STATUS_LAUNCH_ID_ENV, STATUS_RELATIVE_PATH, connect_host, read_status
+from bot.updater import SKIP_ENV, check_and_update, install_requirements
 
 ROOT = Path(__file__).resolve().parent
 VENV_DIR = ROOT / ".venv"
@@ -534,28 +537,101 @@ def needs(value: str, placeholder: tuple[str, ...]) -> bool:
     return not value or value in placeholder
 
 
+def _render_yaml_value(value: object) -> str | None:
+    import yaml
+
+    try:
+        rendered = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, sort_keys=False).strip()
+    except yaml.YAMLError:
+        return None
+    # PyYAML 对标量会附加文档结束标记（"...\n"），去掉它才能内联写回。
+    if rendered.endswith("\n..."):
+        rendered = rendered[: -len("\n...")].strip()
+    return rendered if rendered and "\n" not in rendered else None
+
+
+def render_commented_config(base_text: str, data: dict) -> str | None:
+    """用带注释的模板文本渲染完整配置，保留每一行注释。
+
+    渲染后会重新解析文本，只有与 `data` 完全一致才返回；否则返回 None 由调用方回退。
+    """
+    lines = base_text.replace("\r\n", "\n").splitlines()
+    output: list[str] = []
+    section = ""
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        top = re.match(r"^([A-Za-z_]\w*):\s*$", raw)
+        if top:
+            section = top.group(1)
+            output.append(raw)
+            index += 1
+            continue
+        child = re.match(r"^  ([A-Za-z_]\w*):(.*)$", raw)
+        section_data = data.get(section)
+        if child and isinstance(section_data, dict) and child.group(1) in section_data:
+            key = child.group(1)
+            rendered = _render_yaml_value(section_data[key])
+            if rendered is None:
+                return None
+            block_form = not child.group(2).strip()
+            output.append(f"  {key}: {rendered}")
+            index += 1
+            while block_form and index < len(lines):
+                nxt = lines[index]
+                if not nxt.strip():
+                    break
+                if len(nxt) - len(nxt.lstrip(" ")) <= 2:
+                    break
+                index += 1
+            continue
+        output.append(raw)
+        index += 1
+    text = "\n".join(output) + "\n"
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    return text if parsed == data else None
+
+
 def write_config_yaml(values: dict[tuple[str, str], object]) -> None:
-    """只合并指定字段，按运行时 schema 检查后写入，保留上一次原始字节。"""
+    """合并指定字段并写成一份带完整注释的配置；校验通过后才替换原文件。"""
     import yaml
     from pydantic import ValidationError
     from bot.config import AppConfig
 
+    example_bytes = (ROOT / "config.example.yaml").read_bytes()
     original = CONFIG_PATH.read_bytes() if CONFIG_PATH.exists() else None
-    data = _read_yaml(original) if original is not None else _read_yaml((ROOT / "config.example.yaml").read_bytes())
-    changed = original is None
+    data = _read_yaml(example_bytes)
+    if original is not None:
+        existing = _read_yaml(original)
+        for name, section_data in existing.items():
+            merged = data.get(name)
+            if isinstance(section_data, dict) and isinstance(merged, dict):
+                data[name] = {**merged, **section_data}
+            else:
+                data[name] = section_data
     for (name, key), value in values.items():
         section_data = data.setdefault(name, {})
         if not isinstance(section_data, dict):
             raise DeployError(f"{name} 必须是键值对，未修改原文件")
         if key not in section_data or type(section_data[key]) is not type(value) or section_data[key] != value:
             data[name] = {**section_data, key: value}
-            changed = True
-    candidate = yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode("utf-8") if changed else None
     try:
-        AppConfig.model_validate(_read_yaml(candidate) if candidate is not None else data)
+        AppConfig.model_validate(data)
     except ValidationError as exc:
         raise DeployError(f"配置校验失败，未修改原文件：{_validation_details(exc)}") from exc
-    if candidate is None:
+    example_text = example_bytes.decode("utf-8")
+    base_text = (original or example_bytes).decode("utf-8")
+    rendered = render_commented_config(base_text, data) if "#" in base_text else None
+    if rendered is None:
+        # 现有文件结构不完整时，用带完整注释的模板重新生成（值仍取合并后的 data）
+        rendered = render_commented_config(example_text, data)
+    candidate = (rendered if rendered is not None else yaml.safe_dump(data, sort_keys=False, allow_unicode=True)).encode("utf-8")
+    if original is not None and candidate == original:
         return
     staged = _stage_bytes(CONFIG_PATH, candidate)
     try:
@@ -586,48 +662,160 @@ def _stage_bytes(destination: Path, data: bytes) -> Path:
         raise
 
 
+def _current_value(existing: dict, section_name: str, key: str) -> Any:
+    section_data = existing.get(section_name)
+    if not isinstance(section_data, dict):
+        return None
+    return section_data.get(key)
+
+
+def _bool_default(existing: dict, section_name: str, key: str, default: bool) -> bool:
+    current = _current_value(existing, section_name, key)
+    return current if isinstance(current, bool) else default
+
+
+def _text_default(existing: dict, section_name: str, key: str, default: str) -> str:
+    current = _current_value(existing, section_name, key)
+    if isinstance(current, (str, int, float)) and str(current).strip():
+        return str(current)
+    return default
+
+
+def _ask_choice_field(
+    existing: dict,
+    section_name: str,
+    key: str,
+    label: str,
+    choices: tuple[tuple[str, str], ...],
+    default: str,
+) -> str:
+    current = _current_value(existing, section_name, key)
+    value = str(current) if any(str(current) == name for name, _ in choices) else default
+    index = next((i for i, (name, _) in enumerate(choices) if name == value), 0)
+    return ask_choice(label, list(choices), default_index=index)
+
+
+def _set_optional_flag(values: dict[tuple[str, str], object], existing: dict, section_name: str, key: str, value: bool) -> None:
+    """默认关闭的开关：原配置里没有这一项且保持关闭时，不必写进文件。"""
+    if _current_value(existing, section_name, key) is None and value is False:
+        return
+    values[(section_name, key)] = value
+
+
 def configure() -> None:
-    section("填写最小配置")
-    print("保留已填写的配置；本地向量、识图、TTS、人设切换可稍后单独设置。")
+    """只询问最基本配置；其余参数使用默认值，可稍后直接改 config.yaml。"""
+    section("填写基础配置")
+    print("只询问最基本配置；其余参数保持默认值，可稍后直接修改 config.yaml。")
     existing = read_existing_config()
     for name in ("onebot", "llm"):
         if name in existing and not isinstance(existing[name], dict):
             raise DeployError(f"{name} 必须是键值对，未修改原文件")
     values: dict[tuple[str, str], object] = {}
-    if not CONFIG_PATH.exists():
-        values.update({
-            ("stickers", "enabled"): False,
-            ("proactive", "greetings_enabled"): False,
-        })
-    if needs(config_value(existing, "onebot", "owner_qq"), ("123456789",)):
-        owner_qq = ask("你自己的 QQ 号（只有这个号能私聊机器人）")
-        if not owner_qq.isascii() or not owner_qq.isdigit() or int(owner_qq) in (0, 123456789):
-            raise DeployError("请填写真实的纯数字 QQ 号")
-        values[("onebot", "owner_qq")] = [int(owner_qq)]
+    download_embedding = False
+
+    owner_default = "" if needs(config_value(existing, "onebot", "owner_qq"), ("123456789",)) else config_value(existing, "onebot", "owner_qq")
+    while True:
+        raw = ask("你自己的 QQ 号（多个用逗号分隔）", default=owner_default)
+        parts = [item.strip() for item in raw.replace("，", ",").split(",") if item.strip()]
+        if parts and all(part.isascii() and part.isdigit() and int(part) not in (0, 123456789) for part in parts):
+            values[("onebot", "owner_qq")] = [int(part) for part in parts]
+            break
+        print("  请填写真实的纯数字 QQ 号；示例占位号 123456789 不可用。")
 
     api_key = config_value(existing, "llm", "api_key")
-    if needs(api_key, ("sk-your-api-key",)):
-        api_key = ask("对话模型 API Key（DeepSeek 可在 platform.deepseek.com 创建）")
-        if api_key == "sk-your-api-key":
-            raise DeployError("请使用实际 API Key，而非示例占位符")
-        values[("llm", "api_key")] = api_key
+    key_default = "" if needs(api_key, ("sk-your-api-key",)) else api_key
+    while True:
+        answer = ask("对话模型 API Key（DeepSeek 可在 platform.deepseek.com 创建）", default=key_default)
+        if answer and answer != "sk-your-api-key":
+            values[("llm", "api_key")] = answer
+            break
+        print("  请使用实际 API Key，而非示例占位符。")
 
-    base_url = config_value(existing, "llm", "base_url")
-    model = config_value(existing, "llm", "model")
-    if not base_url or not model:
-        defaults = ask_yes_no("未填写的接口或模型使用 DeepSeek 默认值吗？", default=True)
-        if not base_url:
-            base_url = "https://api.deepseek.com" if defaults else ask("模型接口地址")
-            values[("llm", "base_url")] = base_url
-        if not model:
-            values[("llm", "model")] = "deepseek-flash" if defaults else ask("模型名称")
-        if "json_mode" not in existing.get("llm", {}):
-            values[("llm", "json_mode")] = (
-                "json_object" if urlparse(base_url).hostname == "api.deepseek.com" else "json_schema"
+    existing_base = config_value(existing, "llm", "base_url")
+    existing_model = config_value(existing, "llm", "model")
+    if existing_base and existing_model:
+        base_url = ask("模型接口地址", default=existing_base)
+        model = ask("模型名称", default=existing_model)
+    elif ask_yes_no("模型接口与名称使用 DeepSeek 默认值吗？", default=True):
+        base_url, model = "https://api.deepseek.com", "deepseek-flash"
+    else:
+        base_url = ask("模型接口地址", default="https://api.deepseek.com")
+        model = ask("模型名称", default="deepseek-flash")
+    values[("llm", "base_url")] = base_url
+    values[("llm", "model")] = model
+    existing_mode = config_value(existing, "llm", "json_mode")
+    if existing_mode not in {"json_object", "json_schema"} or existing_base != base_url:
+        # 未显式配置过，或接口地址变了：按服务商自动选择
+        values[("llm", "json_mode")] = "json_object" if urlparse(base_url).hostname == "api.deepseek.com" else "json_schema"
+
+    section("功能开关")
+    embedding_enabled = ask_yes_no(
+        "是否启用语义向量检索？（关闭时改用关键词检索）",
+        default=_bool_default(existing, "embedding", "enabled", False),
+    )
+    _set_optional_flag(values, existing, "embedding", "enabled", embedding_enabled)
+    if embedding_enabled:
+        provider = _ask_choice_field(
+            existing,
+            "embedding",
+            "provider",
+            "向量检索方式：",
+            (
+                ("local", "本地 ONNX 模型 bge-m3（进程内运行、零接口费用；需约 560 MB 模型文件）"),
+                ("openai", "OpenAI 兼容 /embeddings 接口（无需下载模型，按调用计费）"),
+            ),
+            "local",
+        )
+        values[("embedding", "provider")] = provider
+        if provider == "local":
+            model_dir = _text_default(existing, "embedding", "model_dir", "models/bge-m3-onnx")
+            values[("embedding", "model_dir")] = model_dir
+            resolved = Path(model_dir) if Path(model_dir).is_absolute() else (CONFIG_PATH.parent / model_dir).resolve()
+            model_files = [resolved / name for name in ("model_quantized.onnx", "tokenizer.json")]
+            if resolved == MODEL_DIR.resolve() and not all(path.is_file() and path.stat().st_size for path in model_files):
+                download_embedding = ask_yes_no("现在下载本地向量模型（约 560 MB）吗？", default=True)
+        else:
+            values[("embedding", "model")] = ask(
+                "Embedding 模型名称",
+                default=_text_default(existing, "embedding", "model", "text-embedding-3-small"),
             )
+
+    vision_enabled = ask_yes_no(
+        "是否允许机器人看你发的图片？",
+        default=_bool_default(existing, "vision", "enabled", False),
+    )
+    _set_optional_flag(values, existing, "vision", "enabled", vision_enabled)
+    if vision_enabled:
+        mode = _ask_choice_field(
+            existing,
+            "vision",
+            "mode",
+            "识图方式：",
+            (
+                ("direct", "direct（主模型本身能看图，如 deepseek-flash / gpt-4o / gemini / qwen-vl）"),
+                ("caption", "caption（主模型是纯文本，先用视觉模型把图片转成文字描述）"),
+            ),
+            "direct",
+        )
+        values[("vision", "mode")] = mode
+        if mode == "caption":
+            values[("vision", "model")] = ask(
+                "视觉模型名称（必填）",
+                default=_text_default(existing, "vision", "model", ""),
+            )
+
+    tts_enabled = ask_yes_no(
+        "是否启用语音回复？",
+        default=_bool_default(existing, "tts", "enabled", False),
+    )
+    _set_optional_flag(values, existing, "tts", "enabled", tts_enabled)
+    if tts_enabled:
+        _collect_tts_config(existing, values, force_reconfigure=True)
 
     write_config_yaml(values)
     print(f"  配置已就绪：{CONFIG_PATH}")
+    if download_embedding:
+        download_embedding_model()
 
 
 def _utf8_env() -> dict[str, str]:
@@ -1022,7 +1210,7 @@ def start_bot() -> subprocess.Popen | None:
     launch_id = uuid4().hex
     process = _spawn(
         [str(python), "main.py"], cwd=ROOT,
-        env={**_utf8_env(), STATUS_ENV: str(RUN_STATUS_PATH), STATUS_LAUNCH_ID_ENV: launch_id},
+        env={**_utf8_env(), STATUS_ENV: str(RUN_STATUS_PATH), STATUS_LAUNCH_ID_ENV: launch_id, SKIP_ENV: "1"},
     )
     process.deploy_launch_id = launch_id
     return process
@@ -1098,8 +1286,31 @@ def _stop_process(process: subprocess.Popen) -> None:
         process.wait(timeout=5)
 
 
+def maybe_update() -> None:
+    """启动前检查 GitHub 更新；任何失败都只提示，不影响后续启动。"""
+    section("检查更新")
+    result = check_and_update(ROOT)
+    if result.status == "up-to-date":
+        notice(f"  {result.detail}")
+        return
+    if result.status == "updated":
+        notice(f"  {result.detail}")
+        if result.requirements_changed:
+            ok, detail = install_requirements(ROOT, str(VENV_PYTHON))
+            if ok:
+                notice("  依赖清单有变化，已重新安装依赖。")
+            else:
+                notice(f"  依赖安装失败，请手动运行 pip install -r requirements.txt：{detail}")
+        return
+    notice(f"  跳过自动更新：{result.detail}")
+
+
 def run_both(*, no_llbot: bool = False) -> None:
     running: dict[str, subprocess.Popen] = {}
+    # 机器人已在运行时不改代码；父进程检查过后会通过环境变量阻止子进程重复检查。
+    if os.environ.get(SKIP_ENV) != "1" and read_status(RUN_STATUS_PATH) is None:
+        maybe_update()
+    ensure_desktop_shortcut()
     try:
         if not no_llbot and (llbot := start_llbot()) is not None:
             running["LLBot"] = llbot
@@ -1297,6 +1508,107 @@ def _run_in_venv(*args: str) -> int:
         return 130
 
 
+SHORTCUT_NAME = "启动 Penguin-Bot.bat"
+SHORTCUT_MARKER_NAME = ".desktop_shortcut.json"
+
+
+def desktop_dir() -> Path | None:
+    """返回当前用户的桌面目录；非 Windows 或找不到时返回 None。"""
+    if os.name != "nt":
+        return None
+    script = "[Environment]::GetFolderPath('Desktop')"
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        candidate = Path(completed.stdout.strip())
+        if completed.returncode == 0 and candidate.is_dir():
+            return candidate
+    except (OSError, subprocess.SubprocessError):
+        pass
+    fallback = Path.home() / "Desktop"
+    return fallback if fallback.is_dir() else None
+
+
+def _shortcut_content() -> bytes:
+    """双击启动脚本：路径在生成时写入，venv 或项目目录缺失时给出可见提示。"""
+    text = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "title Penguin-Bot\r\n"
+        f'cd /d "{ROOT}" 2>nul\r\n'
+        'if not exist "deploy.py" goto :missing\r\n'
+        'if not exist ".venv\\Scripts\\python.exe" goto :novenv\r\n'
+        '".venv\\Scripts\\python.exe" deploy.py run\r\n'
+        "if errorlevel 1 pause\r\n"
+        "exit /b\r\n"
+        ":novenv\r\n"
+        "echo 未找到虚拟环境，请先在项目目录运行 python deploy.py setup\r\n"
+        "pause\r\n"
+        "exit /b 1\r\n"
+        ":missing\r\n"
+        "echo 找不到项目目录，请重新运行 python deploy.py setup 生成快捷方式\r\n"
+        "pause\r\n"
+        "exit /b 1\r\n"
+    )
+    return text.encode("utf-8")
+
+
+def _shortcut_marker() -> Path:
+    return ROOT / SHORTCUT_MARKER_NAME
+
+
+def _write_shortcut_marker(target: Path) -> None:
+    try:
+        _shortcut_marker().write_text(
+            json.dumps({"shortcut": str(target), "root": str(ROOT)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def create_desktop_shortcut(desktop: Path | None = None) -> Path | None:
+    """在桌面生成双击启动脚本（等同 python deploy.py run）；失败返回 None。"""
+    target_dir = desktop if desktop is not None else desktop_dir()
+    if target_dir is None:
+        return None
+    target = target_dir / SHORTCUT_NAME
+    try:
+        target.write_bytes(_shortcut_content())
+        _write_shortcut_marker(target)
+    except OSError:
+        return None
+    return target
+
+
+def ensure_desktop_shortcut() -> Path | None:
+    """项目被移动后自动修复旧的桌面快捷方式；用户删掉时尊重删除、不再重建。"""
+    marker = _shortcut_marker()
+    try:
+        info = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict) or not info.get("shortcut"):
+        return None
+    target = Path(str(info["shortcut"]))
+    if not target.is_file():
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    try:
+        if target.read_bytes() == _shortcut_content():
+            return target
+        target.write_bytes(_shortcut_content())
+        _write_shortcut_marker(target)
+    except OSError:
+        return None
+    return target
+
+
 def _finish_setup(*, no_llbot: bool = False, force: bool = False) -> int:
     configure()
     if not no_llbot:
@@ -1305,6 +1617,12 @@ def _finish_setup(*, no_llbot: bool = False, force: bool = False) -> int:
     if code == 0:
         command = "python deploy.py run" + (" --no-llbot" if no_llbot else "")
         print(f"\n部署完成。第一次启动请运行：{command}")
+        if ask_yes_no("是否在桌面创建快捷启动脚本（双击即可运行 deploy.py run）？", default=True):
+            shortcut = create_desktop_shortcut()
+            if shortcut is not None:
+                notice(f"  已创建桌面快捷方式：{shortcut}")
+            else:
+                notice("  未创建：找不到桌面目录（仅支持 Windows）。")
     return code
 
 
@@ -1328,6 +1646,7 @@ def interactive_menu() -> int:
             ("tts", "配置或部署语音回复（云端 API / 本地开源模型）"),
             ("doctor", "只检查环境"),
             ("model", "只下载本地向量模型"),
+            ("update", "检查并更新到 GitHub 最新版本"),
         ],
     )
     return _dispatch(choice)
@@ -1344,6 +1663,9 @@ def _dispatch(command: str, *, extra=(), no_llbot=False, force=False, force_mode
         return setup(no_llbot=no_llbot, force=force)
     if command == "_finish_setup":
         return _finish_setup(no_llbot=no_llbot, force=force)
+    if command == "update":
+        maybe_update()
+        return 0
     if command == "run":
         run_both(no_llbot=no_llbot)
     elif command == "doctor":
@@ -1366,7 +1688,7 @@ def main() -> int:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["setup", "run", "doctor", "model", "tts", "persona", "_finish_setup"],
+        choices=["setup", "run", "doctor", "model", "tts", "persona", "update", "_finish_setup"],
         help="要执行的操作，省略时显示菜单",
     )
     parser.add_argument("extra", nargs="*", help="子命令附加参数（例如 persona validate <路径>）")
@@ -1374,11 +1696,14 @@ def main() -> int:
     parser.add_argument("--force-model", action="store_true", help="只重新下载本地向量模型")
     parser.add_argument("--probe-model", "--probe-llm", action="store_true", help="doctor 时发出一次对话模型请求")
     parser.add_argument("--no-llbot", "--skip-llbot", action="store_true", help="使用自行管理的 OneBot 协议端")
+    parser.add_argument("--no-update", action="store_true", help="启动时跳过自动更新检查")
     args = parser.parse_args()
     if args.probe_model and args.command != "doctor":
         parser.error("--probe-model 只能用于 doctor")
     if args.force_model and args.command != "model":
         parser.error("--force-model 只能用于 model")
+    if args.no_update:
+        os.environ[SKIP_ENV] = "1"
 
     try:
         if args.command is None:

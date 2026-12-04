@@ -24,7 +24,7 @@
 python deploy.py setup
 ```
 
-首次安装以纯文字聊天为默认：准备 Python 环境、填写白名单 QQ 号及模型配置、安装 LLBot。不会先下载约 560 MB 的语义向量模型，也不会自动开启识图、语音或主动问候。重新执行向导会保留已有效的配置。
+首次安装只问最基本几项：准备 Python 环境、白名单 QQ 号、对话模型（默认 DeepSeek），以及语音、识图、语义向量检索要不要开；其余参数使用默认值，直接回车即可。重新执行向导会用当前配置作为默认值；想细调温度、Token 预算、限额等参数，直接编辑 `config.yaml`。
 
 1. 执行 `python deploy.py run`，按下文「扫码登录 QQ」完成 LLBot 登录和 OneBot 11 插件配置。已有自管协议端时，在 `setup`、`run` 和 `doctor` 命令后加 `--no-llbot`。
 2. 看到 `OneBot 客户端已连接` 后，从白名单 QQ 向机器人发 `/使用菜单`。收到菜单说明 QQ 通路已打通，这一步不请求模型。
@@ -32,7 +32,25 @@ python deploy.py setup
 
 `python deploy.py doctor` 会区分配置、Bot 监听及 OneBot 连接；检查发现阻断项时返回非零。默认不请求模型；可用 `python deploy.py doctor --probe-model` 单独检查配置的对话模型，这会发起一次可能计费的调用。
 
-首聊成功后再按需启用功能：`python deploy.py model` 下载本地向量模型（下载后在 `config.yaml` 启用）；`python deploy.py tts` 单独配置语音；停机时可用 `python deploy.py persona` 导入人设包，在线时用 `/人设包 切换`。语音、识图等运行配置修改后可发 `/重载`。使用云端模型时，部署和运行无需安装 Ollama。
+首聊成功后仍可单独调整：`python deploy.py model` 补下载本地向量模型；`python deploy.py tts` 单独修改语音方案；停机时可用 `python deploy.py persona` 导入人设包，在线时用 `/人设包 切换`。语音、识图等运行配置修改后可发 `/重载`。使用云端模型时，部署和运行无需安装 Ollama。
+
+### 自动更新
+
+每次执行 `python deploy.py run`（包括双击桌面快捷方式）或直接运行 `main.py`，都会先检查 GitHub 上的 `Penguin-SAMA/Penguin-Bot` 有没有新提交，然后正常启动。**不需要 GitHub 账号，也不需要安装 git**：
+
+- `git clone` 安装：`git fetch` + `git pull --ff-only`，保留提交历史；要求 `main` 分支、工作区干净、能 fast-forward。
+- 压缩包安装（没有 `.git`，例如用 `install.ps1` 一键下载的）：匿名下载 GitHub 上最新的 zip 包，与本地逐文件对比后替换有变化的代码与文档，不需要任何账号。
+
+压缩包更新**只覆盖代码与文档**，以下个人内容永远不动：`config.yaml`、`persona.yaml`、`data/`（数据库、备份）、`knowledge/`、`stickers/`、`personas/`、`.venv/`、`models/`、`llbot/`、`tts_models/`。被替换的旧文件会先备份到 `data/update_backup/<时间>/`。
+
+离线、仓库不可匿名访问（例如以后改成私有）、本地有改动等情况只会打印一行提示，不会阻塞启动；机器人正在运行时不会改动代码。更新后若 `requirements.txt` 有变化会自动补装依赖。想跳过检查可用 `python deploy.py run --no-update` 或设置环境变量 `PENGUIN_BOT_SKIP_UPDATE=1`；想随时手动检查：`python deploy.py update`。如果仓库是私有的，可设置 `GITHUB_TOKEN` 环境变量（只读权限即可）。
+
+### 桌面快捷启动
+
+`setup` 的最后一步会询问是否在桌面创建「启动 Penguin-Bot.bat」，双击它即可运行 `python deploy.py run`，不需要再打开文件夹和终端。脚本里的项目路径取自你本机的实际安装位置（支持带空格、中文的路径），并会检查项目和 `.venv` 是否还在，缺失时窗口保留提示而不是闪退。
+
+- 把整个项目文件夹搬到别处后，下次用任意方式启动一次（例如重新运行 `setup` 或 `deploy.py run`），桌面快捷方式会自动改写成新路径；
+- 你手动删掉桌面文件后不会被强行重建；想重建就重新执行一次 `setup`。
 
 也可以手动部署，见下面的章节。
 
@@ -68,7 +86,7 @@ pip install -r requirements.txt
 
 ### 2. 配置 `config.yaml` 与 `persona.yaml`
 
-复制 `config.example.yaml` 为 `config.yaml` 并编辑：
+`setup` 生成的 `config.yaml` 自带完整注释；也可以直接复制 `config.example.yaml` 为 `config.yaml` 再编辑。`deploy.py` 每次改写配置时都会保留这份注释模板（值会更新，注释不丢），注释的唯一来源是 `config.example.yaml`：
 - `onebot.owner_qq`：填入你自己的 QQ 号（必填，至少一个）。
 - `llm`：填入大模型的 `api_key`、`base_url`、`model`；`json_mode` 按接口能力选择（DeepSeek 用 `json_object`，OpenAI / Ollama 用 `json_schema`）。
 - `embedding`（可选）：启用语义向量检索。用本地模型时设 `provider: "local"` 并先用 `python deploy.py model` 下载模型；用接口时设 `provider: "openai"` 并填入 Embedding 模型。
@@ -97,6 +115,8 @@ pip install -r requirements.txt
 ```powershell
 .\.venv\Scripts\python.exe main.py
 ```
+
+直接运行 `main.py` 也会先检查 GitHub 更新；有更新时拉取并自动重启一次。
 
 日志出现 `OneBot 客户端已连接` 后，先发 `/使用菜单` 测试 QQ 通路，再发普通文字测试模型回复。
 
@@ -148,7 +168,7 @@ pip install -r requirements.txt
 无需模型服务即可检查部署及 QQ 运行逻辑：
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_deploy tests.test_runtime tests.test_persona_activation tests.test_scoped_memory
+.\.venv\Scripts\python.exe -m unittest tests.test_deploy tests.test_updater tests.test_runtime tests.test_persona_activation tests.test_scoped_memory
 ```
 
 完整集成测试使用本机 [Ollama](https://ollama.com)、WebSocket 测试协议端、公网测试图片和本地 ONNX 模型。运行前需启动 Ollama 并下载测试模型：

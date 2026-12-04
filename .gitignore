@@ -14,3 +14,6 @@ tts_models/
 # 导入人设包自动生成的隔离目录（个人笔记与手动收藏表情包不受影响）
 knowledge/_persona/
 stickers/_persona/
+# 自动更新与桌面快捷方式的本地状态
+.update_state.json
+.desktop_shortcut.json
