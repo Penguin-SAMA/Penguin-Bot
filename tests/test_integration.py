@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from websockets.exceptions import ConnectionClosedError, InvalidStatus
+from websockets.exceptions import InvalidStatus
 
 from bot.onebot import QQBotServer
 
@@ -94,16 +94,14 @@ class ConnectionTest(ServerTestCase):
         self.assertTrue(self.napcat.sent.empty())
         self.assertEqual(self.messages(), [])
 
-    async def test_failed_send_action_stops_server(self) -> None:
+    async def test_failed_send_action_leaves_server_running(self) -> None:
         self.napcat.fail_actions = True
         await self.napcat.send_text("/使用菜单")
-        async with asyncio.timeout(30):
-            with self.assertRaises(ExceptionGroup) as ctx:
-                await self.server_task
-        self.assertTrue(ctx.exception.subgroup(RuntimeError))
-        # 服务端崩溃时以 1011 关闭连接
-        with self.assertRaises(ConnectionClosedError):
-            await self.napcat.reader
+        await self.napcat.next_text(timeout=10)
+        self.napcat.fail_actions = False
+        await self.napcat.send_text("/使用菜单")
+        self.assertIn("使用菜单", await self.napcat.next_text(timeout=10))
+        self.assertFalse(self.server_task.done())
 
 
 class ChatFlowTest(ServerTestCase):

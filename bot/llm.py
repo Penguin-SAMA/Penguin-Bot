@@ -6,6 +6,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from .config import LLMConfig, VisionConfig
+from .model_usage import current_chat_purpose, measured_request
 from .schemas import MemoryOps, ReflectionResult
 from .stickers import parse_sticker_tags_text
 
@@ -34,7 +35,8 @@ class LLMClient:
         await self._vision_client.close()
 
     async def chat(self, messages: list[dict[str, Any]]) -> str:
-        resp = await self._client.chat.completions.create(
+        resp = await measured_request(
+            current_chat_purpose(), self._client.chat.completions.create, self.config.base_url,
             model=self.config.model,
             messages=messages,  # type: ignore[arg-type]
             temperature=self.config.temperature,
@@ -52,7 +54,9 @@ class LLMClient:
             prompt += f"\n用户附带的话：{user_text}"
         parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         parts.extend({"type": "image_url", "image_url": {"url": url}} for url in image_data_urls)
-        resp = await self._vision_client.chat.completions.create(
+        resp = await measured_request(
+            "image_caption", self._vision_client.chat.completions.create, self.vision.base_url or self.config.base_url,
+            usage_item_count=len(image_data_urls),
             model=self.vision.model,
             messages=[{"role": "user", "content": parts}],  # type: ignore[arg-type]
             temperature=0.3,
@@ -73,7 +77,9 @@ class LLMClient:
         if context_text:
             prompt += f"\n对方发这张图时顺带说的话：{context_text[:120]}"
         model = self.vision.model or self.config.model
-        resp = await self._vision_client.chat.completions.create(
+        resp = await measured_request(
+            "sticker_label", self._vision_client.chat.completions.create, self.vision.base_url or self.config.base_url,
+            usage_item_count=1,
             model=model,
             messages=[
                 {
@@ -98,6 +104,7 @@ class LLMClient:
         messages: list[dict[str, str]],
         temperature: float,
         schema: type[BaseModel],
+        purpose: str,
     ) -> str:
         if self.config.json_mode == "json_schema":
             response_format: dict[str, Any] = {
@@ -106,7 +113,8 @@ class LLMClient:
             }
         else:
             response_format = {"type": "json_object"}
-        resp = await self._client.chat.completions.create(
+        resp = await measured_request(
+            purpose, self._client.chat.completions.create, self.config.base_url,
             model=model,
             messages=messages,  # type: ignore[arg-type]
             temperature=temperature,
@@ -119,9 +127,11 @@ class LLMClient:
         return content
 
     async def extract_memories(self, messages: list[dict[str, str]]) -> MemoryOps:
-        content = await self._complete_json(self.config.effective_memory_model, messages, 0.2, MemoryOps)
+        content = await self._complete_json(self.config.effective_memory_model, messages, 0.2, MemoryOps, "memory")
         return MemoryOps.model_validate_json(content)
 
     async def run_reflection(self, messages: list[dict[str, str]], model_override: str) -> ReflectionResult:
-        content = await self._complete_json(model_override or self.config.model, messages, 0.4, ReflectionResult)
+        content = await self._complete_json(
+            model_override or self.config.model, messages, 0.4, ReflectionResult, "reflection",
+        )
         return ReflectionResult.model_validate_json(content)

@@ -8,6 +8,7 @@ from openai import AsyncOpenAI
 
 from .config import EmbeddingConfig, LLMConfig
 from .local_embedding import LocalEmbedder
+from .model_usage import measured_request
 
 
 def pack_embedding(vec: np.ndarray) -> bytes:
@@ -50,9 +51,10 @@ class OpenAIEmbeddingClient:
 
     def __init__(self, config: EmbeddingConfig, llm: LLMConfig) -> None:
         self.config = config
+        self._base_url = config.base_url or llm.base_url
         self._client = AsyncOpenAI(
             api_key=config.api_key or llm.api_key,
-            base_url=config.base_url or llm.base_url,
+            base_url=self._base_url,
             timeout=llm.timeout_seconds,
             max_retries=llm.max_retries,
         )
@@ -66,7 +68,10 @@ class OpenAIEmbeddingClient:
         rows: list[list[float]] = []
         for start in range(0, len(texts), self.config.batch_size):
             batch = texts[start : start + self.config.batch_size]
-            resp = await self._client.embeddings.create(model=self.config.model, input=batch)
+            resp = await measured_request(
+                "embedding_remote", self._client.embeddings.create, self._base_url,
+                usage_item_count=len(batch), model=self.config.model, input=batch,
+            )
             ordered = sorted(resp.data, key=lambda item: item.index)
             if len(ordered) != len(batch):
                 raise RuntimeError(f"Embedding 接口返回 {len(ordered)} 条向量，期望 {len(batch)} 条")
@@ -90,10 +95,13 @@ class LocalEmbeddingClient:
     async def embed_texts(self, texts: list[str]) -> np.ndarray:
         if not texts:
             raise ValueError("embed_texts 需要至少一条文本")
-        batches = [
-            await asyncio.to_thread(self._embedder.embed, texts[start : start + self.config.batch_size])
-            for start in range(0, len(texts), self.config.batch_size)
-        ]
+        batches = []
+        for start in range(0, len(texts), self.config.batch_size):
+            batch = texts[start : start + self.config.batch_size]
+            batches.append(await measured_request(
+                "embedding_local", lambda: asyncio.to_thread(self._embedder.embed, batch), None,
+                usage_item_count=len(batch),
+            ))
         return np.concatenate(batches, axis=0)
 
     async def embed_text(self, text: str) -> np.ndarray:

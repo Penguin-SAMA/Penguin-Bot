@@ -12,6 +12,22 @@ from .schemas import ReflectionResult
 logger = logging.getLogger(__name__)
 PERSONA_RULE_TAG_RE = re.compile(r"\[(?:persona|rule|人设)\s*[:：]\s*([^\]]+)\]", re.IGNORECASE)
 
+_REFLECTION_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS reflections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        last_message_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_reflections_user ON reflections(user_id, id DESC);
+
+    CREATE TABLE IF NOT EXISTS reflection_cursors (
+        user_id TEXT PRIMARY KEY,
+        last_message_id INTEGER NOT NULL
+    );
+"""
+
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -71,7 +87,7 @@ class GrowthManager:
         self.config = config
         with self._conn:
             self._conn.executescript(
-                """
+                _REFLECTION_SCHEMA + """
                 CREATE TABLE IF NOT EXISTS growth_traits (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
@@ -90,16 +106,6 @@ class GrowthManager:
                     updated_at TEXT NOT NULL,
                     UNIQUE (user_id, expression)
                 );
-
-                CREATE TABLE IF NOT EXISTS reflections (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    last_message_id INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_reflections_user
-                    ON reflections(user_id, id DESC);
 
                 CREATE TABLE IF NOT EXISTS persona_rules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -171,8 +177,17 @@ class GrowthManager:
         )
 
     def get_last_reflected_message_id(self, user_id: str) -> int:
-        latest = self.get_latest_reflection(user_id)
-        return 0 if latest is None else latest.last_message_id
+        row = self._conn.execute(
+            """
+            SELECT MAX(
+                COALESCE((SELECT last_message_id FROM reflections
+                          WHERE user_id = :user_id ORDER BY id DESC LIMIT 1), 0),
+                COALESCE((SELECT last_message_id FROM reflection_cursors WHERE user_id = :user_id), 0)
+            ) AS last_message_id
+            """,
+            {"user_id": user_id},
+        ).fetchone()
+        return int(row["last_message_id"])
 
     def list_persona_rules(self, user_id: str) -> list[PersonaRule]:
         rows = self._conn.execute(

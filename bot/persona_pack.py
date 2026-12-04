@@ -2,27 +2,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import tempfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import PersonaConfig, load_persona
+from .config import PersonaConfig, load_config, load_persona
 from .knowledge import IGNORED_FILENAMES, SUPPORTED_EXTENSIONS, split_text_chunks
 from .stickers import STICKER_EXTENSIONS, detect_image_extension
 
 VOICE_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac"}
 PERSONA_SUBDIR = "_persona"
 ACTIVE_PACK_FILE = "active_persona_pack.json"
+_ACTIVATION_JOURNAL = ".persona_pack_activation"
+_ACTIVATION_LOCK = ".persona_pack_activation.lock"
 
 
 class VoiceAssetSpec(BaseModel):
@@ -240,6 +244,320 @@ def read_active_pack(data_dir: Path) -> dict[str, Any] | None:
     return json.loads(meta_file.read_text(encoding="utf-8"))
 
 
+@contextmanager
+def _lock_activation(data_dir: Path, filename: str = _ACTIVATION_LOCK) -> Iterator[None]:
+    """Serialize CLI and runtime writers; process exit also releases this lock."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with (data_dir / filename).open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if filename != _ACTIVATION_LOCK:
+                raise RuntimeError("机器人或人设导入正在运行。在线切换请用 QQ 中的 /人设包 切换。") from exc
+            raise RuntimeError("另一个进程正在切换人设包") from exc
+        yield
+
+
+def pack_runtime_session(data_dir: Path):
+    """Keep offline imports from replacing live resources behind the runtime."""
+    return _lock_activation(data_dir, ".persona-runtime.lock")
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _copy_durable(source: Path | str, target: Path | str) -> None:
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+
+
+def _reject_link(path: Path) -> None:
+    # Check Windows junctions as well as symlinks, without following them.
+    if path.is_symlink() or getattr(path.lstat(), "st_reparse_tag", 0):
+        raise ValueError(f"受管理的人设资源不能是链接: {path}")
+
+
+def _backup_target(target: Path, backup: Path) -> str:
+    if not target.exists() and not target.is_symlink():
+        return "absent"
+    _reject_link(target)
+    if target.is_file():
+        _copy_durable(target, backup)
+        return "file"
+    if not target.is_dir():
+        raise ValueError(f"不是普通的人设资源: {target}")
+    # Keep snapshots opaque even if data_dir lives under the recursive knowledge scanner.
+    with backup.open("wb") as handle:
+        with zipfile.ZipFile(handle, "w", strict_timestamps=False) as archive:
+            for entry in target.rglob("*"):
+                _reject_link(entry)
+                if not entry.is_dir() and not entry.is_file():
+                    raise ValueError(f"不是普通的人设资源: {entry}")
+                archive.write(entry, entry.relative_to(target).as_posix())
+        handle.flush()
+        os.fsync(handle.fileno())
+    return "directory"
+
+
+def _remove_target(target: Path) -> None:
+    if target.is_symlink() or not target.is_dir():
+        target.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(target)
+
+
+def _install_target(target: Path, staged: Path) -> None:
+    _remove_target(target)
+    if staged.is_dir():
+        shutil.copytree(staged, target, copy_function=_copy_durable)
+        for directory, _, _ in os.walk(target, topdown=False):
+            _sync_directory(Path(directory))
+    elif staged.is_file():
+        _copy_durable(staged, target)
+    _sync_directory(target.parent)
+
+
+def _restore_target(target: Path, backup: Path, kind: str) -> None:
+    if kind == "file":
+        if not backup.is_file():
+            raise FileNotFoundError(f"缺少人设资源回滚备份: {backup}")
+        _install_target(target, backup)
+    elif kind == "directory":
+        with tempfile.TemporaryDirectory(prefix="persona_restore_") as tmp:
+            snapshot = Path(tmp)
+            with zipfile.ZipFile(backup) as archive:
+                archive.extractall(snapshot)
+            _install_target(target, snapshot)
+    elif kind == "absent":
+        _remove_target(target)
+        _sync_directory(target.parent)
+    else:
+        raise ValueError(f"无法识别的人设资源备份类型: {kind}")
+
+
+def _retire_journal(journal: Path, activation_id: str) -> None:
+    # Never delete backups from a live journal: a second interruption must remain recoverable.
+    retired = journal.with_name(f"{journal.name}.done-{activation_id}")
+    os.replace(journal, retired)
+    _sync_directory(journal.parent)
+    shutil.rmtree(retired, ignore_errors=True)
+
+
+def _recover_locked(data_dir: Path, *, rollback: bool = False) -> bool:
+    journal = data_dir / _ACTIVATION_JOURNAL
+    if not journal.exists():
+        return False
+    state = json.loads((journal / "journal.json").read_text(encoding="utf-8"))
+    activation_id = state["activation_id"]
+    try:
+        active = read_active_pack(data_dir)
+    except (UnicodeError, json.JSONDecodeError):
+        # A damaged legacy pointer cannot be this transaction's atomic publication.
+        active = None
+    if rollback or not isinstance(active, dict) or active.get("activation_id") != activation_id:
+        # Restore the old pointer first, so an interruption during rollback is
+        # recovered as a rollback rather than as an already committed switch.
+        for index, (path, kind) in reversed(list(enumerate(state["targets"]))):
+            _restore_target(Path(path), journal / f"backup-{index}", kind)
+    _retire_journal(journal, activation_id)
+    return True
+
+
+def recover_pack_activation(data_dir: Path) -> bool:
+    """Settle an interrupted activation before startup reads or indexes persona assets.
+
+    Returns True when a pending journal was recovered. Pre-commit activations
+    are rolled back; committed activations keep their installed assets.
+    """
+    data_dir = data_dir.resolve()
+    if not data_dir.exists():
+        return False
+    with _lock_activation(data_dir):
+        return _recover_locked(data_dir)
+
+
+@contextmanager
+def activate_pack(
+    source: str | Path,
+    root_dir: Path,
+    *,
+    personas_dir: Path | None = None,
+    owner_call: str | None = None,
+    knowledge_dir: Path | None = None,
+    stickers_dir: Path | None = None,
+    data_dir: Path | None = None,
+    commit_indexes: Callable[[], None] | None = None,
+) -> Iterator[AppliedPackResult]:
+    """Install validated candidate files, then yield for caller-owned indexing.
+
+    Hold the bot's reader/index lock around this context. An exception in the
+    body or while publishing metadata restores the previous files before it
+    propagates. On normal exit the active metadata is replaced and the optional
+    SQLite commit is invoked before the rollback journal is retired.
+    """
+    root_dir = root_dir.resolve()
+    effective_personas = personas_dir or (root_dir / "personas")
+    effective_kb = (knowledge_dir or (root_dir / "knowledge")).resolve()
+    effective_stk = (stickers_dir or (root_dir / "stickers")).resolve()
+    effective_data = (data_dir or (root_dir / "data")).resolve()
+
+    with _lock_activation(effective_data):
+        _recover_locked(effective_data)
+        candidate = tempfile.TemporaryDirectory(prefix="persona_candidate_")
+        with candidate as tmp:
+            staged = Path(tmp).resolve()
+            with open_pack_source(source, personas_dir=effective_personas) as pack_dir:
+                validated = _stage_pack(pack_dir, staged, owner_call)
+            manifest = validated.manifest
+            voices_dir = effective_data / "persona_voices"
+            if voices_dir.exists() or voices_dir.is_symlink():
+                _reject_link(voices_dir)
+            voices_target = voices_dir / manifest.id
+            targets = (
+                root_dir / "persona.yaml",
+                effective_kb / PERSONA_SUBDIR,
+                effective_stk / PERSONA_SUBDIR,
+                voices_target,
+            )
+            for index, target in enumerate(targets):
+                if any(target.is_relative_to(other) or other.is_relative_to(target) for other in targets[:index]):
+                    raise ValueError(f"受管理的人设资源目录不能重叠: {target}")
+            result = _applied_result(validated, voices_target)
+            activation_id = uuid4().hex
+            active_meta = {
+                "id": manifest.id,
+                "title": manifest.title,
+                "summary": manifest.summary,
+                "version": manifest.version,
+                "persona_name": result.persona_name,
+                "owner_call": result.owner_call,
+                "knowledge_count": result.knowledge_count,
+                "sticker_count": result.sticker_count,
+                "applied_at": datetime.now().isoformat(timespec="seconds"),
+                "activation_id": activation_id,
+                "default_voice_path": result.default_voice_path,
+                "default_prompt_text": result.default_prompt_text,
+                "default_prompt_lang": result.default_prompt_lang,
+                "emotion_refs": result.emotion_refs,
+            }
+            journal = effective_data / _ACTIVATION_JOURNAL
+            with tempfile.TemporaryDirectory(prefix=f"{journal.name}.prep-", dir=effective_data) as prep:
+                prepared = Path(prep)
+                entries = []
+                for index, target in enumerate((*targets, effective_data / ACTIVE_PACK_FILE)):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    entries.append((str(target), _backup_target(target, prepared / f"backup-{index}")))
+                _write_json(prepared / "journal.json", {"activation_id": activation_id, "targets": entries})
+                _write_json(prepared / "active.json.new", active_meta)
+                _sync_directory(prepared)
+                os.replace(prepared, journal)
+
+            try:
+                _sync_directory(effective_data)
+                for target, name in zip(targets, ("persona.yaml", "knowledge", "stickers", "voices"), strict=True):
+                    _install_target(target, staged / name)
+                candidate.cleanup()
+                yield result
+                os.replace(journal / "active.json.new", effective_data / ACTIVE_PACK_FILE)
+                if commit_indexes is not None:
+                    commit_indexes()
+            except BaseException:
+                _recover_locked(effective_data, rollback=True)
+                raise
+
+            # The pointer is already committed. Leave the journal for recovery
+            # if cleanup fails; do not report the committed activation as failed.
+            try:
+                _sync_directory(effective_data)
+                _retire_journal(journal, activation_id)
+            except OSError:
+                pass
+
+
+def _stage_pack(pack_dir: Path, staged: Path, owner_call: str | None) -> ValidatedPack:
+    validated = validate_pack_dir(pack_dir)
+    manifest = validated.manifest
+    persona_dict = validated.persona.model_dump()
+    if owner_call and owner_call.strip():
+        persona_dict["owner_call"] = owner_call.strip()
+    elif manifest.recommended_owner_call and not persona_dict.get("owner_call"):
+        persona_dict["owner_call"] = manifest.recommended_owner_call
+    final_persona = PersonaConfig.model_validate(persona_dict)
+    (staged / "persona.yaml").write_text(dump_persona_yaml(final_persona), encoding="utf-8")
+    (staged / "pack.yaml").write_text(
+        yaml.safe_dump(manifest.model_dump(), allow_unicode=True), encoding="utf-8"
+    )
+    for name, sources in (("knowledge", validated.knowledge_files), ("stickers", validated.sticker_files)):
+        for path in sources:
+            dest = staged / name / path.relative_to(pack_dir / name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+    voice_specs = [*manifest.emotion_voices.values()]
+    if manifest.default_voice is not None:
+        voice_specs.append(manifest.default_voice)
+    for spec in voice_specs:
+        source = _verify_voice_spec(pack_dir / "voices", spec, "voices")
+        dest = (staged / "voices" / spec.file).resolve()
+        if not dest.is_relative_to(staged / "voices"):
+            raise ValueError(f"参考音频路径必须相对于 voices/: {spec.file}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, dest)
+    return validate_pack_dir(staged)
+
+
+def _applied_result(validated: ValidatedPack, voices_target: Path) -> AppliedPackResult:
+    manifest = validated.manifest
+    default = manifest.default_voice
+
+    def voice_path(spec: VoiceAssetSpec) -> str:
+        path = (validated.pack_dir / "voices" / spec.file).resolve()
+        return (voices_target / path.relative_to(validated.pack_dir / "voices")).as_posix()
+
+    return AppliedPackResult(
+        pack_id=manifest.id,
+        title=manifest.title,
+        persona_name=validated.persona.name,
+        owner_call=validated.persona.owner_call,
+        knowledge_count=len(validated.knowledge_files),
+        sticker_count=len(validated.sticker_files),
+        default_voice_path=voice_path(default) if default else "",
+        default_prompt_text=default.prompt_text if default else "",
+        default_prompt_lang=default.prompt_lang if default else "zh",
+        emotion_refs={
+            name: {
+                "ref_audio_path": voice_path(spec),
+                "prompt_text": spec.prompt_text,
+                "prompt_lang": spec.prompt_lang,
+            }
+            for name, spec in manifest.emotion_voices.items()
+        },
+    )
+
+
 def apply_pack(
     source: str | Path,
     root_dir: Path,
@@ -250,108 +568,12 @@ def apply_pack(
     stickers_dir: Path | None = None,
     data_dir: Path | None = None,
 ) -> AppliedPackResult:
-    """先完整校验人设包，通过后隔离式导入 persona.yaml、knowledge/_persona/、stickers/_persona/ 与参考音频。"""
-    root_dir = root_dir.resolve()
-    effective_personas = personas_dir or (root_dir / "personas")
-    effective_kb = (knowledge_dir or (root_dir / "knowledge")).resolve()
-    effective_stk = (stickers_dir or (root_dir / "stickers")).resolve()
-    effective_data = (data_dir or (root_dir / "data")).resolve()
-
-    with open_pack_source(source, personas_dir=effective_personas) as pack_dir:
-        validated = validate_pack_dir(pack_dir)
-        manifest = validated.manifest
-        persona_dict = validated.persona.model_dump()
-        if owner_call and owner_call.strip():
-            persona_dict["owner_call"] = owner_call.strip()
-        elif manifest.recommended_owner_call and not persona_dict.get("owner_call"):
-            persona_dict["owner_call"] = manifest.recommended_owner_call
-        final_persona = PersonaConfig.model_validate(persona_dict)
-
-        # 1. 写入根 persona.yaml
-        (root_dir / "persona.yaml").write_text(dump_persona_yaml(final_persona), encoding="utf-8")
-
-        # 2. 隔离同步 knowledge/_persona/（绝不触碰用户在 knowledge/ 下的个人文档）
-        effective_kb.mkdir(parents=True, exist_ok=True)
-        kb_persona_dir = effective_kb / PERSONA_SUBDIR
-        if kb_persona_dir.exists():
-            shutil.rmtree(kb_persona_dir)
-        if validated.knowledge_files:
-            src_kb_root = pack_dir / "knowledge"
-            for src_file in validated.knowledge_files:
-                rel = src_file.relative_to(src_kb_root)
-                dest_file = kb_persona_dir / rel
-                dest_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_file, dest_file)
-
-        # 3. 隔离同步 stickers/_persona/（绝不触碰用户收藏在 stickers/ 根目录的表情包）
-        effective_stk.mkdir(parents=True, exist_ok=True)
-        stk_persona_dir = effective_stk / PERSONA_SUBDIR
-        if stk_persona_dir.exists():
-            shutil.rmtree(stk_persona_dir)
-        if validated.sticker_files:
-            stk_persona_dir.mkdir(parents=True, exist_ok=True)
-            for src_stk in validated.sticker_files:
-                shutil.copy2(src_stk, stk_persona_dir / src_stk.name)
-
-        # 4. 同步可选语音参考音频到 data/persona_voices/<id>/
-        default_voice_path = ""
-        default_prompt_text = ""
-        default_prompt_lang = "zh"
-        emotion_refs: dict[str, dict[str, str]] = {}
-
-        voices_target = effective_data / "persona_voices" / manifest.id
-        if voices_target.exists():
-            shutil.rmtree(voices_target)
-        if validated.voice_files:
-            src_voices_root = pack_dir / "voices"
-            for src_voice in validated.voice_files:
-                rel_voice = src_voice.relative_to(src_voices_root)
-                dest_voice = voices_target / rel_voice
-                dest_voice.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_voice, dest_voice)
-
-            if manifest.default_voice is not None:
-                default_voice_path = (voices_target / manifest.default_voice.file).resolve().as_posix()
-                default_prompt_text = manifest.default_voice.prompt_text
-                default_prompt_lang = manifest.default_voice.prompt_lang
-
-            for emo_name, spec in manifest.emotion_voices.items():
-                emotion_refs[emo_name] = {
-                    "ref_audio_path": (voices_target / spec.file).resolve().as_posix(),
-                    "prompt_text": spec.prompt_text,
-                    "prompt_lang": spec.prompt_lang,
-                }
-
-        # 5. 记录当前激活的人设包元信息
-        effective_data.mkdir(parents=True, exist_ok=True)
-        active_meta = {
-            "id": manifest.id,
-            "title": manifest.title,
-            "summary": manifest.summary,
-            "version": manifest.version,
-            "persona_name": final_persona.name,
-            "owner_call": final_persona.owner_call,
-            "knowledge_count": len(validated.knowledge_files),
-            "sticker_count": len(validated.sticker_files),
-            "applied_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        (effective_data / ACTIVE_PACK_FILE).write_text(
-            json.dumps(active_meta, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-        return AppliedPackResult(
-            pack_id=manifest.id,
-            title=manifest.title,
-            persona_name=final_persona.name,
-            owner_call=final_persona.owner_call,
-            knowledge_count=len(validated.knowledge_files),
-            sticker_count=len(validated.sticker_files),
-            default_voice_path=default_voice_path,
-            default_prompt_text=default_prompt_text,
-            default_prompt_lang=default_prompt_lang,
-            emotion_refs=emotion_refs,
-        )
+    """Activate a pack without runtime indexing (for CLI and legacy callers)."""
+    with activate_pack(
+        source, root_dir, personas_dir=personas_dir, owner_call=owner_call,
+        knowledge_dir=knowledge_dir, stickers_dir=stickers_dir, data_dir=data_dir,
+    ) as result:
+        return result
 
 
 def _cli_main(argv: list[str] | None = None) -> int:
@@ -426,7 +648,16 @@ def _cli_main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "apply":
-        res = apply_pack(args.source, root, personas_dir=personas_dir, owner_call=args.owner_call or None)
+        config_path = root / "config.yaml"
+        config = load_config(config_path) if config_path.is_file() else None
+        data_dir = config.memory.db_path.parent if config else root / "data"
+        with pack_runtime_session(root / "data"):
+            res = apply_pack(
+                args.source, root, personas_dir=personas_dir, owner_call=args.owner_call or None,
+                knowledge_dir=config.knowledge.dir if config else None,
+                stickers_dir=config.stickers.dir if config else None,
+                data_dir=data_dir,
+            )
         if args.json:
             print(json.dumps(asdict(res), ensure_ascii=False))
         else:

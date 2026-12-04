@@ -121,11 +121,12 @@ class TTSReference(_Section):
 
 class TTSConfig(_Section):
     enabled: bool = False
-    # 本地开源 TTS 服务协议：
+    # TTS 服务协议：
+    # deepseek：DeepSeek 官方 TTS（POST /v1/tools/tts，api_key 留空自动复用 llm.api_key）
     # gpt_sovits：GPT-SoVITS api_v2.py (POST /tts)
     # fish_speech：Fish-Speech / OpenAudio-S1-mini (POST /v1/tts)
-    # openai：OpenAI 兼容 /audio/speech（CosyVoice2 / IndexTTS 等兼容服务）
-    provider: Literal["gpt_sovits", "fish_speech", "openai"] = "gpt_sovits"
+    # openai：OpenAI 兼容 /audio/speech（硅基流动 CosyVoice2 / IndexTTS 等兼容服务）
+    provider: Literal["deepseek", "gpt_sovits", "fish_speech", "openai"] = "gpt_sovits"
     base_url: str = Field(default="http://127.0.0.1:9880", min_length=1)
     api_key: str = ""
     timeout_seconds: float = Field(default=60.0, gt=0)
@@ -163,6 +164,7 @@ class TTSConfig(_Section):
 
 class ProactiveConfig(_Section):
     enabled: bool = True
+    greetings_enabled: bool = True
     check_interval_seconds: int = Field(default=60, ge=10)
     quiet_hours_start: int = Field(default=23, ge=0, le=23)
     quiet_hours_end: int = Field(default=8, ge=0, le=23)
@@ -190,6 +192,7 @@ class ChatConfig(_Section):
 
 class MemoryConfig(_Section):
     db_path: Path = Path("data/bot.db")
+    persona_scope: Literal["shared", "isolated"] = "shared"
     short_term_limit: int = Field(default=24, ge=1)
     summarize_every_n_messages: int = Field(default=10, ge=1)
     # 关闭前缀缓存布局时，每轮注入 Prompt 的长期记忆条数
@@ -211,6 +214,16 @@ class OptimizationConfig(_Section):
     summarize_compare_top_k: int = Field(default=15, ge=0)
     core_memory_limit: int = Field(default=6, ge=0)
     recalled_memory_limit: int = Field(default=6, ge=0)
+    enable_context_budget: bool = True
+    context_budget_tokens: int = Field(default=6000, ge=256)
+    context_extended_budget_tokens: int = Field(default=10000, ge=256)
+    context_protected_turns: int = Field(default=3, ge=1)
+
+    @model_validator(mode="after")
+    def _check_context_budget(self) -> OptimizationConfig:
+        if self.context_extended_budget_tokens < self.context_budget_tokens:
+            raise ValueError("optimization.context_extended_budget_tokens 不能小于 context_budget_tokens")
+        return self
 
 
 class GrowthConfig(_Section):

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import logging
 import sqlite3
+import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -13,6 +17,7 @@ from .memory import extract_tokens, keyword_relevance
 
 SUPPORTED_EXTENSIONS = {".md", ".txt"}
 IGNORED_FILENAMES = {"readme.txt"}
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -90,7 +95,7 @@ class KnowledgeBase:
     def _chunking_key(self) -> str:
         return f"{self.config.chunk_size}/{self.config.chunk_overlap}"
 
-    async def sync(self, embedding: EmbeddingClient | None) -> dict[str, int]:
+    async def sync(self, embedding: EmbeddingClient | None, *, commit: bool = True) -> dict[str, int]:
         """扫描知识库目录：新增或变更的文件重新切分，已删除的文件移除索引，缺失的向量补算。"""
         kb_dir = self.config.dir
         kb_dir.mkdir(parents=True, exist_ok=True)
@@ -109,12 +114,7 @@ class KnowledgeBase:
             and path.name.lower() not in IGNORED_FILENAMES
         }
 
-        with self._conn:
-            for rel in existing.keys() - current.keys():
-                self._conn.execute("DELETE FROM kb_chunks WHERE file_path = ?", (rel,))
-                self._conn.execute("DELETE FROM kb_files WHERE file_path = ?", (rel,))
-                stats["removed"] += 1
-
+        changed: dict[str, tuple[str, list[str], list[bytes | None]]] = {}
         for rel, path in current.items():
             content = path.read_text(encoding="utf-8")
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -125,7 +125,33 @@ class KnowledgeBase:
             blobs: list[bytes | None] = [None] * len(chunks)
             if embedding is not None and chunks:
                 blobs = [pack_embedding(v) for v in await embedding.embed_texts(chunks)]
-            with self._conn:
+                if len(blobs) != len(chunks):
+                    raise ValueError("向量服务返回的知识文本块数量不匹配")
+            changed[rel] = (digest, chunks, blobs)
+            stats["indexed"] += 1
+            stats["chunks"] += len(chunks)
+
+        updates: list[tuple[bytes, int]] = []
+        if embedding is not None:
+            missing = [
+                r for r in self._conn.execute(
+                    "SELECT id, content, file_path FROM kb_chunks WHERE embedding IS NULL ORDER BY id ASC"
+                )
+                if r["file_path"] in current and r["file_path"] not in changed
+            ]
+            if missing:
+                vectors = await embedding.embed_texts([r["content"] for r in missing])
+                if len(vectors) != len(missing):
+                    raise ValueError("向量服务返回的知识文本块数量不匹配")
+                updates = [(pack_embedding(v), r["id"]) for r, v in zip(missing, vectors)]
+
+        # No writes or awaits until all candidate files and embeddings are ready.
+        with self._conn if commit else nullcontext():
+            for rel in existing.keys() - current.keys():
+                self._conn.execute("DELETE FROM kb_chunks WHERE file_path = ?", (rel,))
+                self._conn.execute("DELETE FROM kb_files WHERE file_path = ?", (rel,))
+                stats["removed"] += 1
+            for rel, (digest, chunks, blobs) in changed.items():
                 self._conn.execute("DELETE FROM kb_chunks WHERE file_path = ?", (rel,))
                 self._conn.execute(
                     "INSERT OR REPLACE INTO kb_files (file_path, sha256, chunking, updated_at) VALUES (?, ?, ?, ?)",
@@ -135,21 +161,7 @@ class KnowledgeBase:
                     "INSERT INTO kb_chunks (file_path, chunk_index, content, embedding) VALUES (?, ?, ?, ?)",
                     [(rel, idx, chunk, blob) for idx, (chunk, blob) in enumerate(zip(chunks, blobs))],
                 )
-            stats["indexed"] += 1
-            stats["chunks"] += len(chunks)
-
-        if embedding is not None:
-            missing = self._conn.execute(
-                "SELECT id, content FROM kb_chunks WHERE embedding IS NULL ORDER BY id ASC"
-            ).fetchall()
-            if missing:
-                vectors = await embedding.embed_texts([r["content"] for r in missing])
-                with self._conn:
-                    self._conn.executemany(
-                        "UPDATE kb_chunks SET embedding = ? WHERE id = ?",
-                        [(pack_embedding(v), r["id"]) for r, v in zip(missing, vectors)],
-                    )
-
+            self._conn.executemany("UPDATE kb_chunks SET embedding = ? WHERE id = ?", updates)
         return stats
 
     def list_files(self) -> list[tuple[str, int]]:
@@ -171,8 +183,12 @@ class KnowledgeBase:
         top_k: int,
         min_score: float,
     ) -> list[KnowledgeChunk]:
+        if top_k <= 0:
+            return []
+        started = time.perf_counter()
+        columns = ", embedding" if query_embedding is not None else ""
         rows = self._conn.execute(
-            "SELECT id, file_path, chunk_index, content, embedding FROM kb_chunks"
+            f"SELECT id, file_path, chunk_index, content{columns} FROM kb_chunks ORDER BY id"
         ).fetchall()
         if not rows:
             return []
@@ -187,7 +203,7 @@ class KnowledgeBase:
             query_tokens = extract_tokens(query)
             scores = [keyword_relevance(query_tokens, r["content"]) for r in rows]
 
-        hits = [
+        hits = (
             KnowledgeChunk(
                 id=int(r["id"]),
                 file_path=str(r["file_path"]),
@@ -197,6 +213,7 @@ class KnowledgeBase:
             )
             for r, score in zip(rows, scores)
             if score >= min_score
-        ]
-        hits.sort(key=lambda item: item.score, reverse=True)
-        return hits[:top_k]
+        )
+        result = heapq.nlargest(top_k, hits, key=lambda item: item.score)
+        logger.debug("知识检索候选 %d 条，命中 %d 条，耗时 %.1f ms", len(rows), len(result), (time.perf_counter() - started) * 1000)
+        return result

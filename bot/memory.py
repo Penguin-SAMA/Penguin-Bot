@@ -7,15 +7,40 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
+from typing import Literal
 
 import numpy as np
 
 from .embedding import cosine_scores, unpack_embedding
+from .growth import _REFLECTION_SCHEMA
 from .schemas import MemoryOps
 
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CONTENT_CHARS = 12000
+DeletionKind = Literal["chat", "long_term", "both"]
+
+
+def scoped_user_id(user_id: int | str, persona_id: str | None) -> str:
+    """Keep legacy QQ keys unchanged; length-prefix role IDs to avoid collisions."""
+    if persona_id is None:
+        return str(user_id)
+    return f"persona:{len(persona_id)}:{persona_id}:{user_id}"
+
+
+@dataclass(frozen=True)
+class DeletionSnapshot:
+    user_id: str
+    kind: DeletionKind
+    generation: int
+    message_count: int
+    memory_count: int
+    reflection_count: int
+    # AUTOINCREMENT IDs make these stable bounds even if some rows are pruned.
+    _message_id: int
+    _memory_id: int
+    _reflection_id: int
 
 
 @dataclass
@@ -140,6 +165,11 @@ class MemoryStore:
                     after_message_id INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS deletion_generations (
+                    user_id TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
@@ -151,6 +181,8 @@ class MemoryStore:
                     embedding BLOB,
                     UNIQUE (user_id, content)
                 );
+                CREATE INDEX IF NOT EXISTS idx_memories_user_rank
+                    ON memories(user_id, importance DESC, updated_at DESC, id DESC);
 
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,7 +200,7 @@ class MemoryStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
-                """
+                """ + _REFLECTION_SCHEMA
             )
 
     def close(self) -> None:
@@ -187,6 +219,105 @@ class MemoryStore:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    # -------------------- 本地数据删除 --------------------
+
+    def get_generation(self, user_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT generation FROM deletion_generations WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return 0 if row is None else int(row["generation"])
+
+    def is_generation_current(self, user_id: str, generation: int) -> bool:
+        """Check after all awaits and before the synchronous result write."""
+        return self.get_generation(user_id) == generation
+
+    def snapshot_deletion(self, user_id: str, kind: DeletionKind) -> DeletionSnapshot:
+        """Preview exactly the still-existing IDs in this scope and selection."""
+        if kind not in ("chat", "long_term", "both"):
+            raise ValueError(f"Unknown deletion kind: {kind!r}")
+        row = self._conn.execute(
+            """
+            WITH chat AS (
+                SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS last_id
+                FROM messages WHERE user_id = :user_id AND :chat
+            ), facts AS (
+                SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS last_id
+                FROM memories WHERE user_id = :user_id AND :facts
+            ), summaries AS (
+                SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS last_id
+                FROM reflections WHERE user_id = :user_id AND :chat
+            )
+            SELECT COALESCE((SELECT generation FROM deletion_generations WHERE user_id = :user_id), 0)
+                   AS generation,
+                   chat.n AS message_count, chat.last_id AS message_id,
+                   facts.n AS memory_count, facts.last_id AS memory_id,
+                   summaries.n AS reflection_count, summaries.last_id AS reflection_id
+            FROM chat, facts, summaries
+            """,
+            {"user_id": user_id, "chat": kind != "long_term", "facts": kind != "chat"},
+        ).fetchone()
+        return DeletionSnapshot(
+            user_id, kind, row["generation"], row["message_count"], row["memory_count"],
+            row["reflection_count"], row["message_id"], row["memory_id"], row["reflection_id"],
+        )
+
+    def apply_deletion(self, snapshot: DeletionSnapshot) -> dict[str, int] | None:
+        """Commit a preview once; return actual row counts, or None if stale.
+
+        Chat removal also drops previewed reflection summaries while keeping the
+        reflection cursor and learned traits. Long-term deletion leaves the raw
+        source and its extraction flags unchanged.
+        """
+        user_id = snapshot.user_id
+        with self._conn:
+            # Compare and bump in the first write, so even another connection
+            # cannot commit a deletion between the generation check and this one.
+            updated = self._conn.execute(
+                """
+                INSERT INTO deletion_generations (user_id, generation)
+                SELECT :user_id, :generation + 1
+                WHERE :generation = COALESCE(
+                    (SELECT generation FROM deletion_generations WHERE user_id = :user_id), 0
+                )
+                ON CONFLICT(user_id) DO UPDATE SET generation = excluded.generation
+                """,
+                {"user_id": user_id, "generation": snapshot.generation},
+            )
+            if not updated.rowcount:
+                return None
+
+            counts = {"messages": 0, "memories": 0}
+            if snapshot.kind != "long_term":
+                counts["messages"] = self._conn.execute(
+                    "DELETE FROM messages WHERE user_id = ? AND id <= ?",
+                    (user_id, snapshot._message_id),
+                ).rowcount
+                self._conn.execute(
+                    "DELETE FROM context_resets WHERE user_id = ? AND after_message_id <= ?",
+                    (user_id, snapshot._message_id),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO reflection_cursors (user_id, last_message_id)
+                    SELECT user_id, MAX(last_message_id) FROM reflections
+                    WHERE user_id = ? AND id <= ?
+                    GROUP BY user_id
+                    ON CONFLICT(user_id) DO UPDATE
+                    SET last_message_id = MAX(reflection_cursors.last_message_id, excluded.last_message_id)
+                    """,
+                    (user_id, snapshot._reflection_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM reflections WHERE user_id = ? AND id <= ?",
+                    (user_id, snapshot._reflection_id),
+                )
+            if snapshot.kind != "chat":
+                counts["memories"] = self._conn.execute(
+                    "DELETE FROM memories WHERE user_id = ? AND id <= ?",
+                    (user_id, snapshot._memory_id),
+                ).rowcount
+        return counts
 
     # -------------------- 对话记录 --------------------
 
@@ -323,15 +454,28 @@ class MemoryStore:
 
     # -------------------- 长期记忆 --------------------
 
-    def list_memories(self, user_id: str) -> list[MemoryItem]:
+    def list_memories(self, user_id: str, limit: int | None = None) -> list[MemoryItem]:
+        return self._list_memories(user_id, limit=limit)
+
+    def count_memories(self, user_id: str) -> int:
+        return self._conn.execute("SELECT COUNT(*) FROM memories WHERE user_id = ?", (user_id,)).fetchone()[0]
+
+    def list_memories_page(self, user_id: str, *, offset: int, limit: int) -> list[MemoryItem]:
+        return self._list_memories(user_id, limit=limit, offset=offset)
+
+    def _list_memories(
+        self, user_id: str, *, limit: int | None, core_only: bool = False, offset: int = 0,
+    ) -> list[MemoryItem]:
+        core_filter = "AND (importance >= 4 OR category IN ('profile', 'relationship'))" if core_only else ""
         rows = self._conn.execute(
-            """
+            f"""
             SELECT id, user_id, category, content, importance, created_at, updated_at, embedding
             FROM memories
-            WHERE user_id = ?
+            WHERE user_id = ? {core_filter}
             ORDER BY importance DESC, updated_at DESC, id DESC
+            LIMIT ? OFFSET ?
             """,
-            (user_id,),
+            (user_id, -1 if limit is None else limit, offset),
         ).fetchall()
         return [_row_to_memory(r) for r in rows]
 
@@ -361,8 +505,22 @@ class MemoryStore:
         query_embedding: np.ndarray | None,
     ) -> list[MemoryItem]:
         """按重要度、话题相关度与新鲜度综合排序；有查询向量时用余弦相似度，否则用关键词重合度。"""
+        if limit <= 0:
+            return []
+        started = perf_counter()
         items = self.list_memories(user_id)
-        if not items or limit <= 0:
+        ranked = self._rank_memories(items, query, limit, query_embedding)
+        logger.debug("长期记忆召回：候选 %d 条，耗时 %.1f ms", len(items), (perf_counter() - started) * 1000)
+        return ranked
+
+    def _rank_memories(
+        self,
+        items: list[MemoryItem],
+        query: str,
+        limit: int,
+        query_embedding: np.ndarray | None,
+    ) -> list[MemoryItem]:
+        if not items:
             return []
 
         if query_embedding is not None:
@@ -396,19 +554,25 @@ class MemoryStore:
         query_embedding: np.ndarray | None,
     ) -> list[MemoryItem]:
         """常驻核心画像 + 本轮话题召回，去重合并。"""
+        started = perf_counter()
+        if recalled_limit <= 0 and core_limit >= 0:
+            core = self._list_memories(user_id, limit=core_limit, core_only=True) if core_limit else []
+            logger.debug("长期记忆核心读取：读取 %d 条，耗时 %.1f ms", len(core), (perf_counter() - started) * 1000)
+            return core
         items = self.list_memories(user_id)
         core = [m for m in items if m.importance >= 4 or m.category in ("profile", "relationship")][:core_limit]
         if recalled_limit <= 0:
             return core
 
         chosen_ids = {m.id for m in core}
-        pool = self.get_relevant_memories(
-            user_id,
+        pool = self._rank_memories(
+            items,
             query=query,
             limit=len(core) + recalled_limit,
             query_embedding=query_embedding,
         )
         extras = [m for m in pool if m.id not in chosen_ids][:recalled_limit]
+        logger.debug("长期记忆分层召回：候选 %d 条，耗时 %.1f ms", len(items), (perf_counter() - started) * 1000)
         return core + extras
 
     def _upsert_memory(
@@ -447,7 +611,7 @@ class MemoryStore:
         content: str,
         category: str,
         importance: int,
-        embedding: bytes | None,
+        embedding: bytes | None = None,
     ) -> int:
         with self._conn:
             self._upsert_memory(user_id, category, content, importance, embedding, _now_iso())
@@ -462,17 +626,29 @@ class MemoryStore:
                 "DELETE FROM memories WHERE id = ? AND user_id = ?",
                 (memory_id, user_id),
             )
-        return cur.rowcount > 0
+            if not cur.rowcount:
+                return False
+            self._conn.execute(
+                """
+                INSERT INTO deletion_generations (user_id, generation) VALUES (?, 1)
+                ON CONFLICT(user_id) DO UPDATE SET generation = generation + 1
+                """,
+                (user_id,),
+            )
+        return True
 
     def apply_memory_ops(
         self,
         user_id: str,
         ops: MemoryOps,
         embeddings: dict[str, bytes] | None,
+        *,
+        reminder_user_id: str | None = None,
     ) -> dict[str, int]:
         """应用记忆增删改与日程提醒；调用方负责在 `with store.conn:` 事务中调用。
 
         embeddings 为 None 表示未启用语义向量；否则必须包含每条新增/更新内容的向量。
+        reminder_user_id 可指定提醒对应的真实 QQ，未指定时沿用 user_id。
         """
         stats = {"added": 0, "updated": 0, "deleted": 0, "reminders": 0}
         now = _now_iso()
@@ -520,11 +696,12 @@ class MemoryStore:
             )
             stats["added" if is_new else "updated"] += 1
 
+        reminder_owner = user_id if reminder_user_id is None else reminder_user_id
         for rem in ops.reminders:
             if rem.remind_time <= now_dt:
                 logger.warning("模型提取的提醒时间 %s 已经过去，已忽略：%s", rem.remind_at, rem.content)
                 continue
-            if self._insert_reminder(user_id, rem.remind_time, rem.content, now):
+            if self._insert_reminder(reminder_owner, rem.remind_time, rem.content, now):
                 stats["reminders"] += 1
 
         return stats
