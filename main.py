@@ -1,16 +1,40 @@
 from __future__ import annotations
 
-import asyncio
-import logging
 import os
 import sys
 from pathlib import Path
 
-from bot.onebot import QQBotServer
-from bot.persona_pack import pack_runtime_session
-from bot.run_status import STATUS_ENV, STATUS_RELATIVE_PATH, write_status
-
 ROOT = Path(__file__).resolve().parent
+
+
+def _self_update() -> None:
+    """启动前从 GitHub 检查更新；有更新时拉取并重启自身以加载新代码。"""
+    if os.environ.get("PENGUIN_BOT_SKIP_UPDATE") == "1":
+        return
+    from bot.updater import SKIP_ENV, check_and_update, install_requirements
+
+    result = check_and_update(ROOT)
+    if result.status == "updated":
+        print(f"  {result.detail}")
+        if result.requirements_changed:
+            ok, detail = install_requirements(ROOT, sys.executable)
+            if not ok:
+                print(f"  依赖安装失败，继续用当前依赖启动：{detail}")
+                return
+        os.environ[SKIP_ENV] = "1"
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    elif result.status == "error":
+        print(f"  自动更新已跳过：{result.detail}")
+
+
+_self_update()
+
+import asyncio  # noqa: E402
+import logging  # noqa: E402
+
+from bot.onebot import QQBotServer  # noqa: E402
+from bot.persona_pack import pack_runtime_session  # noqa: E402
+from bot.run_status import STATUS_ENV, STATUS_RELATIVE_PATH, write_status  # noqa: E402
 
 
 def setup_logging() -> None:
