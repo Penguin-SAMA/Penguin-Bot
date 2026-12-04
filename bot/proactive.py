@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Protocol
 
 from .config import ProactiveConfig
 from .memory import MemoryStore, ReminderItem
+from .onebot_transport import OneBotDeliveryUnknown
 
+logger = logging.getLogger(__name__)
 
 class ProactiveTarget(Protocol):
     def is_connected(self) -> bool: ...
@@ -69,12 +72,19 @@ class ProactiveScheduler:
         value = self.memory.get_meta(self._skip_key(user_id))
         return None if value is None else datetime.fromisoformat(value)
 
-    def greeting_due(self, user_id: str, now: datetime) -> bool:
-        if self.is_quiet_hour(now.hour):
+    def greetings_enabled(self, user_id: str) -> bool:
+        preference = self.memory.get_meta(f"greetings_disabled:{user_id}")
+        return self.config.enabled and (self.config.greetings_enabled if preference is None else preference != "1")
+
+    def set_greetings_enabled(self, user_id: str, enabled: bool) -> None:
+        self.memory.set_meta(f"greetings_disabled:{user_id}", "0" if enabled else "1")
+
+    def greeting_due(self, user_id: str, now: datetime, *, state_user_id: str | None = None) -> bool:
+        if not self.greetings_enabled(user_id) or self.is_quiet_hour(now.hour):
             return False
         if self.daily_count(user_id, now) >= self.config.max_daily_proactive:
             return False
-        last_time = self.memory.get_last_message_time(user_id)
+        last_time = self.memory.get_last_message_time(state_user_id or user_id)
         if last_time is None:
             return False
         if (now - last_time).total_seconds() / 3600.0 < self.config.min_idle_hours:
@@ -120,23 +130,58 @@ class ProactiveScheduler:
             return stats
 
         fresh, missed = self.split_due_reminders(now)
+        owners = set(target.owner_ids())
 
         for user_id, items in missed.items():
-            await target.send_missed_reminders(int(user_id), items)
+            if int(user_id) not in owners:
+                continue
+            try:
+                await target.send_missed_reminders(int(user_id), items)
+            except OneBotDeliveryUnknown:
+                logger.warning("错过提醒汇总发送结果未知，停止重发")
+                for rem in items:
+                    self.memory.set_reminder_status(rem.id, "expired")
+                continue
+            except sqlite3.Error:
+                raise
+            except Exception as exc:
+                logger.warning("错过提醒汇总未确认：%s", type(exc).__name__)
+                continue
             for rem in items:
                 self.memory.set_reminder_status(rem.id, "expired")
             stats["missed_notified"] += len(items)
 
         for rem in fresh:
-            await target.send_reminder(int(rem.user_id), rem.content)
+            if int(rem.user_id) not in owners:
+                continue
+            try:
+                await target.send_reminder(int(rem.user_id), rem.content)
+            except OneBotDeliveryUnknown:
+                logger.warning("提醒 #%d 发送结果未知，停止重发", rem.id)
+                self.memory.set_reminder_status(rem.id, "expired")
+                continue
+            except sqlite3.Error:
+                raise
+            except Exception as exc:
+                logger.warning("提醒未确认：%s", type(exc).__name__)
+                continue
             self.memory.set_reminder_status(rem.id, "sent")
             stats["reminders_sent"] += 1
 
-        for owner in target.owner_ids():
+        scope_user = getattr(target, "state_user_id", str)
+        for owner in sorted(owners):
             uid = str(owner)
-            if not self.greeting_due(uid, now):
+            if not self.greeting_due(uid, now, state_user_id=scope_user(owner)):
                 continue
-            if await target.send_greeting(owner):
+            try:
+                sent = await target.send_greeting(owner)
+            except sqlite3.Error:
+                raise
+            except Exception as exc:
+                logger.warning("主动问候失败：%s", type(exc).__name__)
+                self.record_greeting_skipped(uid, now)
+                continue
+            if sent:
                 self.record_greeting_sent(uid, now)
                 stats["greetings_sent"] += 1
             else:

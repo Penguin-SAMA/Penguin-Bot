@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import base64
 import hashlib
 import io
@@ -88,7 +90,7 @@ class StickerManager:
     def update_config(self, config: StickerConfig) -> None:
         self.config = config
 
-    def scan_directory(self) -> dict[str, int]:
+    def scan_directory(self, *, commit: bool = True) -> dict[str, int]:
         """扫描表情包目录并同步到数据库。"""
         stk_dir = self.config.dir
         stk_dir.mkdir(parents=True, exist_ok=True)
@@ -105,7 +107,7 @@ class StickerManager:
                     current[f"_persona/{path.name}"] = path
         added = current.keys() - existing
         removed = existing - current.keys()
-        with self._conn:
+        with self._conn if commit else nullcontext():
             self._conn.executemany(
                 "INSERT INTO stickers (filename, tags, created_at) VALUES (?, ?, ?)",
                 [(name, ",".join(tags_from_filename(current[name].stem)), _now_iso()) for name in sorted(added)],
