@@ -4,6 +4,7 @@ __pycache__/
 venv/
 data/
 config.yaml
+config.yaml.bak
 *.log
 .test_work/
 # 部署脚本下载的协议端、本地向量模型与本地语音模型（体积大，可随时重新下载）

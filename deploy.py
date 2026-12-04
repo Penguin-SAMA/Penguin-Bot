@@ -1,9 +1,9 @@
-"""一键部署脚本：准备 Python 环境、下载本地向量模型、引导填写配置、启动协议端与机器人。
+"""一键部署脚本：准备 Python 环境、引导填写配置、启动协议端与机器人。
 
 只使用标准库，可以在没有装任何第三方包的情况下运行：
 
     python deploy.py            # 按菜单选择
-    python deploy.py setup      # 完整部署
+    python deploy.py setup      # 最小部署
     python deploy.py run        # 启动机器人与协议端
     python deploy.py doctor     # 检查环境
 
@@ -13,18 +13,26 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import http.client
 import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import venv
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
+
+from bot.run_status import STATUS_ENV, STATUS_LAUNCH_ID_ENV, STATUS_RELATIVE_PATH, connect_host, read_status
 
 ROOT = Path(__file__).resolve().parent
 VENV_DIR = ROOT / ".venv"
@@ -35,7 +43,7 @@ LLBOT_EXE = LLBOT_DIR / ("LuckyLillia.exe" if os.name == "nt" else "LuckyLillia"
 LLBOT_WEBUI_PORT = 3080
 MODEL_DIR = ROOT / "models" / "bge-m3-onnx"
 TTS_MODELS_DIR = ROOT / "tts_models"
-DATA_DIR = ROOT / "data"
+RUN_STATUS_PATH = ROOT / STATUS_RELATIVE_PATH
 REQUIREMENTS = ROOT / "requirements.txt"
 
 LLBOT_RELEASE_URL = (
@@ -45,6 +53,7 @@ LLBOT_RELEASE_URL = (
 HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
 EMBEDDING_MODEL_REPO = "onnx-community/bge-m3-ONNX"
 TTS_DEFAULT_URLS = {
+    "deepseek": "https://api.deepseek.com",
     "gpt_sovits": "http://127.0.0.1:9880",
     "fish_speech": "http://127.0.0.1:8081",
     "openai": "http://127.0.0.1:8000",
@@ -221,32 +230,63 @@ def notice(text: str = "") -> None:
 
 
 def download(url: str, destination: Path) -> None:
-    """流式下载到目标文件；失败时删掉半成品再抛出。"""
+    """下载到同目录临时文件，完成后原子替换；失败时保留旧文件。"""
     destination.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(url, headers={"User-Agent": "dafeiyu-deploy/1.0"})
     total = 0
-    with urllib.request.urlopen(request, timeout=60) as response, destination.open("wb") as handle:
-        while chunk := response.read(DOWNLOAD_CHUNK):
-            handle.write(chunk)
-            total += len(chunk)
-            print(f"\r  已下载 {total / 1024 / 1024:6.1f} MB", end="", flush=True)
-    print()
-    if total == 0:
-        destination.unlink()
-        raise DeployError(f"下载内容为空：{url}")
+    temp = None
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            length = response.headers.get("Content-Length")
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=f".{destination.name}.", suffix=".part", delete=False) as handle:
+                temp = Path(handle.name)
+                while chunk := response.read(DOWNLOAD_CHUNK):
+                    handle.write(chunk)
+                    total += len(chunk)
+                    print(f"\r  已下载 {total / 1024 / 1024:6.1f} MB", end="", flush=True)
+                if not total or (length is not None and total != int(length)):
+                    raise DeployError(f"下载内容为空或长度不完整：{destination.name}")
+                handle.flush()
+                os.fsync(handle.fileno())
+        temp.replace(destination)
+        print()
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise DeployError(f"下载 {destination.name} 失败：{exc}") from exc
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def download_embedding_model(force: bool = False) -> None:
     """下载 bge-m3 的量化 ONNX 模型与分词器文件（约 560 MB）。"""
     section("下载本地向量模型（bge-m3 量化 ONNX，约 560 MB）")
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    MODEL_DIR.parent.mkdir(parents=True, exist_ok=True)
+    previous = MODEL_DIR.with_name(f".{MODEL_DIR.name}.previous")
+    if previous.exists() and not MODEL_DIR.exists():
+        previous.replace(MODEL_DIR)
+    pending = []
     for remote in EMBEDDING_MODEL_FILES:
         target = MODEL_DIR / Path(remote).name
-        if target.is_file() and not force:
+        if target.is_file() and target.stat().st_size > 0 and not force:
             print(f"  已存在，跳过：{target.name}")
             continue
-        print(f"  从 {HF_ENDPOINT} 下载 {remote}")
-        download(f"{HF_ENDPOINT}/{EMBEDDING_MODEL_REPO}/resolve/main/{remote}", target)
+        pending.append(remote)
+    if pending:
+        if previous.exists():
+            raise DeployError(f"找到未清理的模型备份：{previous}，请检查后再重试")
+        with tempfile.TemporaryDirectory(dir=MODEL_DIR.parent, prefix=".embedding-") as folder:
+            stage = Path(folder) / "model"
+            stage.mkdir()
+            replace_names = {Path(remote).name for remote in pending}
+            if MODEL_DIR.is_dir():
+                shutil.copytree(
+                    MODEL_DIR, stage, dirs_exist_ok=True,
+                    ignore=lambda path, _: replace_names if Path(path) == MODEL_DIR else set(),
+                )
+            for remote in pending:
+                print(f"  从 {HF_ENDPOINT} 下载 {remote}")
+                download(f"{HF_ENDPOINT}/{EMBEDDING_MODEL_REPO}/resolve/main/{remote}", stage / Path(remote).name)
+            _promote_directory(stage, MODEL_DIR, previous)
     print(f"  模型文件已就绪：{MODEL_DIR}")
 
 
@@ -262,12 +302,45 @@ def install_llbot(force: bool = False) -> None:
             "https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases 的对应包，"
             f"解压到 {LLBOT_DIR} 后重新运行本脚本。"
         )
-    archive = LLBOT_DIR.with_suffix(".zip")
-    download(LLBOT_RELEASE_URL, archive)
-    shutil.unpack_archive(str(archive), str(LLBOT_DIR))
-    archive.unlink()
-    if not LLBOT_EXE.is_file():
-        raise DeployError(f"解压后没有找到 {LLBOT_EXE.name}，请检查压缩包内容")
+    # 用固定的恢复目录处理两次移动之间的中断，下次 setup 会恢复旧安装。
+    old_dir = LLBOT_DIR.with_name(f".{LLBOT_DIR.name}.previous")
+    if old_dir.exists():
+        if not LLBOT_DIR.exists():
+            old_dir.replace(LLBOT_DIR)
+            if LLBOT_EXE.is_file() and not force:
+                return
+        else:
+            raise DeployError(f"找到未清理的协议端备份：{old_dir}，请检查后再重试")
+    with tempfile.TemporaryDirectory(dir=LLBOT_DIR.parent, prefix=".llbot-") as folder:
+        archive = Path(folder) / "llbot.zip"
+        stage = Path(folder) / "install"
+        download(LLBOT_RELEASE_URL, archive)
+        try:
+            shutil.unpack_archive(archive, stage)
+        except (OSError, ValueError, shutil.ReadError) as exc:
+            raise DeployError(f"协议端压缩包解压失败：{exc}") from exc
+        if not (stage / LLBOT_EXE.name).is_file():
+            raise DeployError(f"解压后没有找到 {LLBOT_EXE.name}，请检查压缩包内容")
+        if LLBOT_DIR.exists():
+            # 保留已有运行数据、账号和插件，只更新发行包提供的文件。
+            merged = Path(folder) / "merged"
+            shutil.copytree(LLBOT_DIR, merged)
+            shutil.copytree(stage, merged, dirs_exist_ok=True, ignore=shutil.ignore_patterns("data"))
+            stage = merged
+        _promote_directory(stage, LLBOT_DIR, old_dir)
+
+
+def _promote_directory(stage: Path, destination: Path, backup: Path) -> None:
+    if destination.exists():
+        destination.replace(backup)
+    try:
+        stage.replace(destination)
+    except BaseException:
+        if backup.exists() and not destination.exists():
+            backup.replace(destination)
+        raise
+    if backup.exists():
+        shutil.rmtree(backup)
 
 
 def has_nvidia_gpu() -> tuple[bool, str]:
@@ -303,18 +376,21 @@ def install_local_tts(choice: str, force: bool = False) -> tuple[Path, str]:
 
     target_dir = TTS_MODELS_DIR / choice
     TTS_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    if target_dir.is_dir() and (target_dir / ".git").exists() and not force:
+    if target_dir.is_dir() and (target_dir / ".git").exists():
         print(f"  源码目录已存在，跳过克隆：{target_dir}")
     else:
-        if target_dir.exists() and force:
-            shutil.rmtree(target_dir)
-        clone_cmd = ["git", "clone", "--depth", "1"]
-        if choice == "cosyvoice2":
-            clone_cmd.append("--recursive")
-        clone_cmd.extend([spec["git_url"], str(target_dir)])
-        print(f"  克隆官方仓库：{spec['git_url']}")
-        if subprocess.run(clone_cmd, cwd=TTS_MODELS_DIR).returncode != 0:
-            raise DeployError(f"克隆 {spec['name']} 仓库失败，请检查网络连接")
+        if target_dir.exists():
+            raise DeployError(f"{target_dir} 已存在但不是 Git 工作目录，请移动到其他位置后重试")
+        with tempfile.TemporaryDirectory(dir=TTS_MODELS_DIR, prefix=".tts-source-") as folder:
+            stage = Path(folder) / "source"
+            clone_cmd = ["git", "clone", "--depth", "1"]
+            if choice == "cosyvoice2":
+                clone_cmd.append("--recursive")
+            clone_cmd.extend([spec["git_url"], str(stage)])
+            print(f"  克隆官方仓库：{spec['git_url']}")
+            if subprocess.run(clone_cmd, cwd=TTS_MODELS_DIR).returncode != 0:
+                raise DeployError(f"克隆 {spec['name']} 仓库失败，请检查网络连接")
+            stage.replace(target_dir)
 
     tts_venv = target_dir / ".venv"
     tts_python = tts_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -350,18 +426,29 @@ def install_local_tts(choice: str, force: bool = False) -> tuple[Path, str]:
             raise DeployError(f"安装 {spec['name']} 依赖失败，请查看上面的 pip 输出")
 
     weights_dir = target_dir / spec["weights_subdir"]
-    weights_dir.mkdir(parents=True, exist_ok=True)
-    if any(weights_dir.iterdir()) and not force:
-        print(f"  模型权重目录非空，跳过下载：{weights_dir}")
+    weights_dir.parent.mkdir(parents=True, exist_ok=True)
+    marker = ".deploy-download-complete"
+    backup = weights_dir.with_name(f".{weights_dir.name}.previous")
+    if backup.exists() and not weights_dir.exists():
+        backup.replace(weights_dir)
+    if (weights_dir / marker).is_file() and not force:
+        print(f"  模型权重已经完整下载，跳过：{weights_dir}")
     else:
+        if backup.exists():
+            raise DeployError(f"找到未清理的模型备份：{backup}，请检查后再重试")
         print(f"  从镜像站（{HF_ENDPOINT}）下载模型权重：{spec['hf_repo']} -> {weights_dir}")
-        dl_code = (
-            "from huggingface_hub import snapshot_download; "
-            f"snapshot_download(repo_id={spec['hf_repo']!r}, local_dir={str(weights_dir)!r}, endpoint={HF_ENDPOINT!r})"
-        )
-        dl_env = {**os.environ, "HF_ENDPOINT": HF_ENDPOINT}
-        if subprocess.run([str(tts_python), "-c", dl_code], cwd=target_dir, env=dl_env).returncode != 0:
-            raise DeployError(f"下载 {spec['hf_repo']} 模型权重失败，请检查网络或代理设置")
+        with tempfile.TemporaryDirectory(dir=weights_dir.parent, prefix=".tts-weights-") as folder:
+            stage = Path(folder) / "weights"
+            dl_code = (
+                "from huggingface_hub import snapshot_download; "
+                f"snapshot_download(repo_id={spec['hf_repo']!r}, local_dir={str(stage)!r}, endpoint={HF_ENDPOINT!r})"
+            )
+            dl_env = {**os.environ, "HF_ENDPOINT": HF_ENDPOINT}
+            result = subprocess.run([str(tts_python), "-c", dl_code], cwd=target_dir, env=dl_env)
+            if result.returncode or not stage.is_dir() or not any(p.name != ".cache" for p in stage.iterdir()):
+                raise DeployError(f"下载 {spec['hf_repo']} 模型权重失败，请检查网络或代理设置")
+            (stage / marker).touch()
+            _promote_directory(stage, weights_dir, backup)
 
     if choice == "cosyvoice2":
         (target_dir / "openai_tts_server.py").write_text(_COSYVOICE_SERVER_SCRIPT, encoding="utf-8")
@@ -400,49 +487,37 @@ def setup_venv() -> None:
 # -------------------- 配置 --------------------
 
 
-def read_existing_config() -> dict:
-    """读取已有的 config.yaml；没有装 PyYAML 时用一个够用的简易解析器。"""
-    if not CONFIG_PATH.is_file():
-        return {}
-    text = CONFIG_PATH.read_text(encoding="utf-8")
+def _read_yaml(text: bytes) -> dict:
+    import yaml
+
     try:
-        import yaml  # type: ignore[import-not-found]
-    except ModuleNotFoundError:
-        return _parse_simple_yaml(text)
-    data = yaml.safe_load(text)
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark is not None else ""
+        raise DeployError(f"{CONFIG_PATH.name} 不是有效的 YAML{location}，未修改原文件") from exc
     if not isinstance(data, dict):
-        raise DeployError(f"{CONFIG_PATH} 顶层不是键值对")
+        raise DeployError(f"{CONFIG_PATH.name} 顶层必须是键值对")
     return data
 
 
-def _parse_simple_yaml(text: str) -> dict:
-    """只支持本项目配置用到的两层结构与标量列表，用于在装依赖前读取已填的值。"""
-    data: dict = {}
-    current: dict | None = None
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip())
-        stripped = line.strip()
-        if indent == 0:
-            key = stripped.rstrip(":")
-            current = {}
-            data[key] = current
-            continue
-        if current is None:
-            continue
-        if stripped.startswith("- "):
-            # 列表项挂到上一个键下，例如 owner_qq 的 QQ 号
-            for existing_key in reversed(list(current)):
-                if isinstance(current[existing_key], list):
-                    current[existing_key].append(stripped[2:].strip().strip('"').strip("'"))
-                    break
-            continue
-        key, _, value = stripped.partition(":")
-        value = value.strip().strip('"').strip("'")
-        current[key] = [] if not value else value
-    return data
+def read_existing_config() -> dict:
+    return _read_yaml(CONFIG_PATH.read_bytes()) if CONFIG_PATH.is_file() else {}
+
+
+def _validation_details(exc: Any) -> str:
+    # Pydantic's default error output may include config values (API keys etc.).
+    return "；".join(f"{'.'.join(map(str, err['loc'])) or '顶层'} ({err['type']})" for err in exc.errors())
+
+
+def _load_runtime_config():
+    from bot.config import AppConfig
+    from pydantic import ValidationError
+
+    try:
+        return AppConfig.model_validate(_read_yaml(CONFIG_PATH.read_bytes()))
+    except ValidationError as exc:
+        raise DeployError(f"配置校验失败：{_validation_details(exc)}") from exc
 
 
 def config_value(data: dict, section_name: str, key: str) -> str:
@@ -460,142 +535,99 @@ def needs(value: str, placeholder: tuple[str, ...]) -> bool:
 
 
 def write_config_yaml(values: dict[tuple[str, str], object]) -> None:
-    """按 config.example.yaml 的结构写入 config.yaml，只替换需要用户填写的字段。
+    """只合并指定字段，按运行时 schema 检查后写入，保留上一次原始字节。"""
+    import yaml
+    from pydantic import ValidationError
+    from bot.config import AppConfig
 
-    values 的键是 (配置段, 字段名)。模板里自带的示例值（例如示例 QQ 号）会被替换或删除。
-    """
-    template = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
-    output: list[str] = []
-    section_name = ""
-    skip_template_list_items = False
+    original = CONFIG_PATH.read_bytes() if CONFIG_PATH.exists() else None
+    data = _read_yaml(original) if original is not None else _read_yaml((ROOT / "config.example.yaml").read_bytes())
+    changed = original is None
+    for (name, key), value in values.items():
+        section_data = data.setdefault(name, {})
+        if not isinstance(section_data, dict):
+            raise DeployError(f"{name} 必须是键值对，未修改原文件")
+        if key not in section_data or type(section_data[key]) is not type(value) or section_data[key] != value:
+            data[name] = {**section_data, key: value}
+            changed = True
+    candidate = yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode("utf-8") if changed else None
+    try:
+        AppConfig.model_validate(_read_yaml(candidate) if candidate is not None else data)
+    except ValidationError as exc:
+        raise DeployError(f"配置校验失败，未修改原文件：{_validation_details(exc)}") from exc
+    if candidate is None:
+        return
+    staged = _stage_bytes(CONFIG_PATH, candidate)
+    try:
+        if original is not None:
+            backup = CONFIG_PATH.with_suffix(".yaml.bak")
+            staged_backup = _stage_bytes(backup, original)
+            try:
+                staged_backup.replace(backup)
+            finally:
+                staged_backup.unlink(missing_ok=True)
+        staged.replace(CONFIG_PATH)
+    finally:
+        staged.unlink(missing_ok=True)
 
-    for line in template.splitlines():
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip())
-        if indent == 0 and stripped.endswith(":") and not stripped.startswith("#"):
-            section_name = stripped[:-1]
-            skip_template_list_items = False
 
-        key = next(
-            (k for k in values if k[0] == section_name and stripped.startswith(f"{k[1]}:")),
-            None,
-        )
-        if key is not None:
-            prefix = line[:indent]
-            value = values[key]
-            if isinstance(value, list):
-                output.append(f"{prefix}{key[1]}:")
-                output.extend(f"{prefix}  - {json.dumps(item, ensure_ascii=False)}" for item in value)
-                skip_template_list_items = True
-            else:
-                output.append(f"{prefix}{key[1]}: {json.dumps(value, ensure_ascii=False)}")
-            continue
-
-        if stripped.startswith("- "):
-            if skip_template_list_items:
-                # 模板里该列表自带的示例项已被替换
-                continue
-            output.append(line)
-            continue
-        skip_template_list_items = False
-        output.append(line)
-
-    CONFIG_PATH.write_text("\n".join(output) + "\n", encoding="utf-8")
+def _stage_bytes(destination: Path, data: bytes) -> Path:
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=f".{destination.name}.", delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return temp
+    except BaseException:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+        raise
 
 
 def configure() -> None:
-    section("选择机器人人设包")
-    applied_pack = _configure_persona_in_setup()
-
-    section("填写配置")
-    print("配置文件里已经填好的项会保留，只询问还空着的项。")
+    section("填写最小配置")
+    print("保留已填写的配置；本地向量、识图、TTS、人设切换可稍后单独设置。")
     existing = read_existing_config()
-
-    owner_qq = config_value(existing, "onebot", "owner_qq")
-    if not owner_qq.isdigit() or owner_qq == "123456789":
+    for name in ("onebot", "llm"):
+        if name in existing and not isinstance(existing[name], dict):
+            raise DeployError(f"{name} 必须是键值对，未修改原文件")
+    values: dict[tuple[str, str], object] = {}
+    if not CONFIG_PATH.exists():
+        values.update({
+            ("stickers", "enabled"): False,
+            ("proactive", "greetings_enabled"): False,
+        })
+    if needs(config_value(existing, "onebot", "owner_qq"), ("123456789",)):
         owner_qq = ask("你自己的 QQ 号（只有这个号能私聊机器人）")
-        if not owner_qq.isdigit() or owner_qq == "123456789":
+        if not owner_qq.isascii() or not owner_qq.isdigit() or int(owner_qq) in (0, 123456789):
             raise DeployError("请填写真实的纯数字 QQ 号")
-    else:
-        print(f"  已配置的 QQ 号：{owner_qq}")
+        values[("onebot", "owner_qq")] = [int(owner_qq)]
 
     api_key = config_value(existing, "llm", "api_key")
     if needs(api_key, ("sk-your-api-key",)):
-        api_key = ask("DeepSeek API Key（在 platform.deepseek.com 创建）")
-        if not api_key.startswith("sk-"):
-            print("  提示：DeepSeek 的 Key 通常以 sk- 开头，请确认没有复制错。")
+        api_key = ask("对话模型 API Key（DeepSeek 可在 platform.deepseek.com 创建）")
+        if api_key == "sk-your-api-key":
+            raise DeployError("请使用实际 API Key，而非示例占位符")
+        values[("llm", "api_key")] = api_key
 
     base_url = config_value(existing, "llm", "base_url")
     model = config_value(existing, "llm", "model")
-    if base_url and model:
-        print(f"  已配置的模型：{model}（接口 {base_url}）")
-    else:
-        base_url = base_url or "https://api.deepseek.com"
-        model = model or "deepseek-flash"
-        if not ask_yes_no(f"对话模型使用 {model}（接口 {base_url}）吗？", default=True):
-            base_url = ask("模型接口地址")
-            model = ask("模型名称")
-
-    json_mode = config_value(existing, "llm", "json_mode")
-    if json_mode not in ("json_object", "json_schema"):
-        json_mode = ask_choice(
-            "后台记忆整理要求模型输出 JSON 的方式（按接口支持选择）：",
-            [
-                ("json_object", "json_object：只保证输出是合法 JSON，DeepSeek 用这个"),
-                ("json_schema", "json_schema：按字段强制约束输出，OpenAI / Ollama / 本地模型用这个"),
-            ],
-            default_index=0,
-        )
-    else:
-        print(f"  已配置的 JSON 输出方式：{json_mode}")
-
-    embedding_value = config_value(existing, "embedding", "enabled")
-    if embedding_value:
-        embedding_enabled = embedding_value.lower() == "true"
-        print(f"  已配置的语义向量开关：{'启用' if embedding_enabled else '关闭'}")
-    else:
-        embedding_enabled = ask_yes_no(
-            f"启用本地语义向量检索吗？（模型已在 {MODEL_DIR.name}，运行占用约 900 MB 内存）",
-            default=True,
-        )
-
-    vision_value = config_value(existing, "vision", "enabled")
-    if vision_value:
-        vision_enabled = vision_value.lower() == "true"
-        print(f"  已配置的识图开关：{'启用' if vision_enabled else '关闭'}")
-    else:
-        vision_enabled = ask_yes_no("允许机器人看你发的图片吗？（DeepSeek 可直接识图）", default=True)
-
-    tts_value = config_value(existing, "tts", "enabled")
-    if tts_value:
-        tts_enabled = tts_value.lower() == "true"
-        print(f"  已配置的语音回复开关：{'启用' if tts_enabled else '关闭'}")
-    else:
-        print()
-        print("  [语音功能说明] 开启后，大肥鱼会在合适气氛（安慰、晚安、吐槽、主动问候/提醒）")
-        print("  或你要求时发送自然语音；支持「云端 API（0 显存）」与「本地开源模型」两种方式。")
-        tts_enabled = ask_yes_no("是否启用拟人化主动语音回复？", default=False)
-
-    values: dict[tuple[str, str], object] = {
-        ("onebot", "owner_qq"): [int(owner_qq)],
-        ("llm", "api_key"): api_key,
-        ("llm", "base_url"): base_url,
-        ("llm", "model"): model,
-        ("llm", "json_mode"): json_mode,
-        ("embedding", "enabled"): embedding_enabled,
-        ("embedding", "provider"): "local",
-        ("vision", "enabled"): vision_enabled,
-        ("vision", "mode"): "direct",
-        ("tts", "enabled"): tts_enabled,
-    }
-    if embedding_enabled:
-        values[("embedding", "model_dir")] = MODEL_DIR.relative_to(ROOT).as_posix()
-
-    if tts_enabled:
-        _collect_tts_config(existing, values, applied_pack=applied_pack)
+    if not base_url or not model:
+        defaults = ask_yes_no("未填写的接口或模型使用 DeepSeek 默认值吗？", default=True)
+        if not base_url:
+            base_url = "https://api.deepseek.com" if defaults else ask("模型接口地址")
+            values[("llm", "base_url")] = base_url
+        if not model:
+            values[("llm", "model")] = "deepseek-flash" if defaults else ask("模型名称")
+        if "json_mode" not in existing.get("llm", {}):
+            values[("llm", "json_mode")] = (
+                "json_object" if urlparse(base_url).hostname == "api.deepseek.com" else "json_schema"
+            )
 
     write_config_yaml(values)
-    print(f"  已写入 {CONFIG_PATH}")
+    print(f"  配置已就绪：{CONFIG_PATH}")
 
 
 def _utf8_env() -> dict[str, str]:
@@ -612,23 +644,19 @@ def _run_persona_pack_cli(*cli_args: str) -> Any:
     return json.loads(result.stdout)
 
 
-def _select_and_import_pack(*, allow_keep: bool) -> dict[str, Any] | None:
+def _select_and_import_pack() -> dict[str, Any]:
     packs: list[dict[str, Any]] = _run_persona_pack_cli("list")
     options: list[tuple[str, str]] = [
         (p["id"], f"{p['title']}（设定知识库 {p['knowledge_count']} 篇）— {p['summary']}")
         for p in packs
     ]
     options.append(("__external__", "从外部目录或 .zip 压缩包导入自定义人设包"))
-    if allow_keep:
-        options.append(("__keep__", "保留当前已有的 persona.yaml 不改动"))
 
     choice = ask_choice(
         "请选择要使用的机器人人设包（也可参考 personas/AGENT_PROMPT_人设卡制作规范.md 让你的 Agent 定制）：",
         options,
         default_index=0,
     )
-    if choice == "__keep__":
-        return None
     source = ask("请输入人设包目录路径或 .zip 文件路径") if choice == "__external__" else choice
 
     info: dict[str, Any] = _run_persona_pack_cli("validate", source)
@@ -640,16 +668,6 @@ def _select_and_import_pack(*, allow_keep: bool) -> dict[str, Any] | None:
         f"同步设定知识库 {applied['knowledge_count']} 篇，专属表情包 {applied['sticker_count']} 张。"
     )
     return applied
-
-
-def _configure_persona_in_setup() -> dict[str, Any] | None:
-    active_file = DATA_DIR / "active_persona_pack.json"
-    if active_file.is_file():
-        active = json.loads(active_file.read_text(encoding="utf-8"))
-        print(f"  当前已激活人设包：{active.get('title')}（角色：{active.get('persona_name')}，称呼：{active.get('owner_call')}）")
-        if not ask_yes_no("是否更换或重新导入其他人设包？", default=False):
-            return None
-    return _select_and_import_pack(allow_keep=True)
 
 
 def manage_persona(extra_args: list[str] | None = None) -> None:
@@ -696,8 +714,8 @@ def manage_persona(extra_args: list[str] | None = None) -> None:
         target = ask("请输入要校验的人设包 ID、目录路径或 .zip 文件路径")
         manage_persona(["validate", target])
     else:
-        _select_and_import_pack(allow_keep=False)
-        print("  如果机器人正在运行，在 QQ 私聊发送 /重载（或直接用 /人设包 切换）即可生效。")
+        _select_and_import_pack()
+        print("  下次启动时生效。在线切换请在 QQ 私聊发送 /人设包 切换。")
 
 
 def _collect_tts_config(
@@ -752,13 +770,30 @@ def _collect_tts_config(
         api_vendor = ask_choice(
             "选择云端语音 API 服务商：",
             [
+                ("deepseek", "DeepSeek 官方 TTS（最快捷：直接复用 DeepSeek API Key，内置 stella 女声 / tide 男声）"),
                 ("siliconflow", "硅基流动 SiliconFlow（支持 CosyVoice2-0.5B / IndexTTS-2 / Fish-Speech 1.5）"),
                 ("fish_audio", "Fish Audio 官方 API（海量社区真人/角色音色，口语感极强）"),
                 ("custom", "自定义 OpenAI 兼容 /v1/audio/speech 接口"),
             ],
             default_index=0,
         )
-        if api_vendor == "siliconflow":
+        if api_vendor == "deepseek":
+            ds_voice = ask_choice(
+                "选择 DeepSeek 官方音色：",
+                [
+                    ("stella", "stella（温柔自然女声，默认）"),
+                    ("tide", "tide（沉稳清晰男声）"),
+                ],
+                default_index=0,
+            )
+            values[("tts", "provider")] = "deepseek"
+            values[("tts", "base_url")] = "https://api.deepseek.com"
+            values[("tts", "api_key")] = ""
+            values[("tts", "voice")] = ds_voice
+            values[("tts", "media_type")] = "wav"
+            values[("tts", "launch_cmd")] = ""
+            values[("tts", "launch_cwd")] = ""
+        elif api_vendor == "siliconflow":
             sf_model = ask_choice(
                 "选择硅基流动语音模型：",
                 [
@@ -872,11 +907,6 @@ def configure_tts_only() -> None:
     section("配置语音回复（TTS）")
     existing = read_existing_config()
     values: dict[tuple[str, str], object] = {}
-    for sec in ("onebot", "llm", "embedding", "vision"):
-        sec_data = existing.get(sec)
-        if isinstance(sec_data, dict):
-            for k, v in sec_data.items():
-                values[(sec, k)] = v
     if ask_yes_no("启用拟人化主动语音回复？", default=True):
         values[("tts", "enabled")] = True
         _collect_tts_config(existing, values, force_reconfigure=True)
@@ -889,57 +919,113 @@ def configure_tts_only() -> None:
 # -------------------- 协议端与机器人 --------------------
 
 
-def configure_llbot_onebot() -> None:
+def configure_llbot_onebot(status) -> None:
     """打印在协议端里添加反向 WebSocket 需要的参数。"""
-    config = read_existing_config()
-    port = config_value(config, "onebot", "port") or "8080"
-    path = config_value(config, "onebot", "path") or "/onebot/v11/ws"
-    token = config_value(config, "onebot", "access_token")
-    print(f"  需要在协议端 WebUI 里为 OneBot 11 添加一条反向 WebSocket：ws://127.0.0.1:{port}{path}")
-    notice(f"  消息格式选 array，Token：{token or '留空'}")
+    config = _load_runtime_config().onebot
+    host = connect_host(status.host)
+    if ":" in host:
+        host = f"[{host}]"
+    notice(f"  OneBot 11 反向 WebSocket：ws://{host}:{status.port}{config.path}")
+    notice(f"  消息格式选 array；Token：{'填写 config.yaml 中的 onebot.access_token' if config.access_token else '留空'}")
 
 
-def is_port_listening(port: int) -> bool:
-    """检查本机端口是否已被占用，用来识别已经在运行的协议端或机器人。"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.5)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+def is_port_listening(port: int, host: str = "127.0.0.1") -> bool:
+    if not port:
+        return False
+    try:
+        with socket.create_connection((connect_host(host), port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def _check_bind(host: str, port: int) -> None:
+    """Test the configured listener address; listening on a port isn't proof of identity."""
+    for family, kind, proto, _, addr in socket.getaddrinfo(host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE):
+        try:
+            with socket.socket(family, kind, proto) as sock:
+                if family == socket.AF_INET6:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                if os.name == "nt":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(addr)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) in (10013, 10048):
+                raise DeployError(f"端口冲突：{host}:{port} 不可绑定（已被占用或保留）") from exc
+            raise
+
+
+def _llbot_webui_responds() -> bool:
+    connection = http.client.HTTPConnection("127.0.0.1", LLBOT_WEBUI_PORT, timeout=0.75)
+    try:
+        connection.request("GET", "/")
+        response = connection.getresponse()
+        body = response.read(64 * 1024).lower()
+        return response.status == 200 and (b"llbot" in body or b"luckylillia" in body)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def _spawn(args, *, cwd: Path, env: dict | None = None, executable: Path | None = None) -> subprocess.Popen:
+    options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    return subprocess.Popen(args, cwd=cwd, env=env, executable=executable, **options)
+
+
+def _ensure_llbot_temp_dir() -> None:
+    """确保 plugin-onebot11 转码 SILK 时使用的旧版临时目录存在，避免 Cannot open SILK output。"""
+    llbot_data = LLBOT_DIR / "bin" / "llbot" / "data"
+    if llbot_data.is_dir():
+        (llbot_data / "plugin-data" / "@luckylillia-dev+plugin-nt-protocol" / "temp").mkdir(parents=True, exist_ok=True)
 
 
 def start_llbot() -> subprocess.Popen | None:
     section("启动 QQ 协议端")
+    _ensure_llbot_temp_dir()
     if is_port_listening(LLBOT_WEBUI_PORT):
-        print(f"  {LLBOT_WEBUI_PORT} 端口已有服务在监听，认为协议端已在运行，跳过启动。")
+        if not _llbot_webui_responds():
+            raise DeployError(f"端口冲突：{LLBOT_WEBUI_PORT} 被占用，未识别为 LLBot WebUI")
+        print(f"  已识别 LLBot WebUI，跳过启动。")
         print(f"  控制台地址：http://127.0.0.1:{LLBOT_WEBUI_PORT}")
-        configure_llbot_onebot()
         return None
     if not LLBOT_EXE.is_file():
         raise DeployError(f"协议端不存在：{LLBOT_EXE}，请先运行 python deploy.py setup")
-    process = subprocess.Popen(
-        [str(LLBOT_EXE), "--plugin", "@luckylillia-dev/plugin-nt-protocol", "--ntqq-mode=direct"],
-        cwd=LLBOT_DIR,
-    )
-    print("  首次启动会自动下载 Node.js 与协议端本体，并打开网页控制台。")
+    print("  首次启动可能下载 Node.js 与协议端本体，并打开网页控制台。")
     notice("  请依次完成：")
     notice("    1. 填写 Auth Token（在 https://auth.luckylillia.com 获取）")
     notice("    2. 在登录页用手机 QQ 扫描二维码，登录机器人用的 QQ 号")
     notice("    3. 在「插件」里安装 OneBot 11，按下文的地址添加一条反向 WebSocket")
-    configure_llbot_onebot()
-    return process
+    return _spawn(
+        [str(LLBOT_EXE), "--plugin", "@luckylillia-dev/plugin-nt-protocol", "--ntqq-mode=direct"],
+        cwd=LLBOT_DIR,
+    )
 
 
 def start_bot() -> subprocess.Popen | None:
     section("启动机器人")
-    config = read_existing_config()
-    port = int(config_value(config, "onebot", "port") or 8080)
-    if is_port_listening(port):
-        print(f"  {port} 端口已有服务在监听，认为机器人已在运行，跳过启动。")
-        return None
-    python = venv_python()
     if not CONFIG_PATH.is_file():
         raise DeployError(f"缺少 {CONFIG_PATH}，请先运行 python deploy.py setup")
+    config = _load_runtime_config().onebot
+    status = read_status(RUN_STATUS_PATH, expected_host=config.host, expected_port=config.port)
+    if status is not None:
+        notice(f"  已确认机器人在运行（PID {status.pid}），不重复启动。")
+        configure_llbot_onebot(status)
+        notice("  OneBot 已连接。" if status.onebot_connected else "  机器人正在等待 OneBot 连接。")
+        return None
+    if config.port:
+        _check_bind(config.host, config.port)
+    python = venv_python()
     print(f"  使用 {python} 启动 main.py")
-    return subprocess.Popen([str(python), "main.py"], cwd=ROOT)
+    launch_id = uuid4().hex
+    process = _spawn(
+        [str(python), "main.py"], cwd=ROOT,
+        env={**_utf8_env(), STATUS_ENV: str(RUN_STATUS_PATH), STATUS_LAUNCH_ID_ENV: launch_id},
+    )
+    process.deploy_launch_id = launch_id
+    return process
 
 
 def _parse_local_port(url: str) -> tuple[bool, int | None]:
@@ -952,63 +1038,147 @@ def _parse_local_port(url: str) -> tuple[bool, int | None]:
 
 
 def start_tts() -> subprocess.Popen | None:
-    config = read_existing_config()
-    if config_value(config, "tts", "enabled").lower() != "true":
+    tts = _load_runtime_config().tts
+    if not tts.enabled:
+        return None
+    is_local, port = _parse_local_port(tts.base_url)
+    if not is_local or port is None:
         return None
     section("启动本地语音服务（TTS）")
-    provider = config_value(config, "tts", "provider") or "gpt_sovits"
-    base_url = config_value(config, "tts", "base_url") or TTS_DEFAULT_URLS.get(provider, "http://127.0.0.1:9880")
-    is_local, port = _parse_local_port(base_url)
-    if is_local and port is not None and is_port_listening(port):
-        print(f"  {port} 端口已有服务在监听，认为本地 TTS 服务（{provider}）已在运行，跳过启动。")
+    host = urlparse(tts.base_url).hostname
+    if is_port_listening(port, host):
+        notice(f"  本地 TTS 端口 {port} 已有服务监听（身份未验证），不重复启动。")
         return None
-    launch_cmd = config_value(config, "tts", "launch_cmd")
-    launch_cwd = config_value(config, "tts", "launch_cwd")
-    if not launch_cmd:
-        notice(f"  未检测到本地 TTS 服务在监听（{base_url}）。")
-        notice("  请手动启动你的本地 TTS 服务，或在 config.yaml 填写 tts.launch_cmd 让本脚本自动拉起。")
+    if not tts.launch_cmd:
+        notice("  本地 TTS 未监听且未设置 tts.launch_cmd；需要时请手动启动。")
         return None
-    cwd = Path(launch_cwd) if launch_cwd else ROOT
+    cwd = CONFIG_PATH.parent / tts.launch_cwd
     if not cwd.is_dir():
         raise DeployError(f"tts.launch_cwd 指定的目录不存在：{cwd}")
-    cmd_args = shlex.split(launch_cmd, posix=(os.name != "nt"))
-    print(f"  在 {cwd} 中启动本地 TTS（{provider}）：{launch_cmd}")
-    return subprocess.Popen(cmd_args, cwd=cwd)
+    cmd = tts.launch_cmd.strip()
+    if not cmd:
+        raise DeployError("tts.launch_cmd 不能为空白")
+    print(f"  在 {cwd} 中启动本地 TTS（{tts.provider}）")
+    if os.name == "nt":
+        # Preserve argument quoting, but resolve cwd-relative executables explicitly:
+        # CreateProcess searches the caller's cwd, not the cwd passed for the child.
+        first = next(iter(shlex.shlex(cmd, posix=False))) if cmd.startswith('"') else cmd.split(maxsplit=1)[0]
+        candidate = cwd / first.strip('"')
+        executable = next((p for p in (candidate, candidate.with_suffix(".exe")) if p.is_file()), None)
+        return _spawn(cmd, cwd=cwd, executable=executable)
+    return _spawn(shlex.split(cmd), cwd=cwd)
 
 
-def run_both() -> None:
-    llbot = start_llbot()
-    tts = start_tts()
-    time.sleep(3)
-    bot = start_bot()
-    running = [p for p in (bot, tts, llbot) if p is not None]
-    if not running:
-        notice()
-        notice("协议端和机器人都在运行中，没有需要启动的进程。")
+def _stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
         return
-    notice()
-    notice("按 Ctrl+C 一起停止本脚本启动的进程。")
     try:
-        while True:
-            for process in running:
-                if process.poll() is not None:
-                    raise DeployError(f"进程已退出（退出码 {process.returncode}），请看上面的日志")
-            time.sleep(1)
-    except KeyboardInterrupt:
-        print("\n正在停止……")
-    finally:
-        for process in running:
-            if process.poll() is None:
+        if os.name == "nt" and isinstance(process.pid, int):
+            # LLBot also launches Node subprocesses; terminate only this owned tree.
+            result = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, timeout=5)
+            if result.returncode:
                 process.terminate()
-        for process in running:
-            if process.poll() is None:
-                process.wait(timeout=15)
+        elif isinstance(process.pid, int):
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except (OSError, subprocess.TimeoutExpired):
+        if process.poll() is None:
+            process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt" and isinstance(process.pid, int):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            process.kill()
+        process.wait(timeout=5)
+
+
+def run_both(*, no_llbot: bool = False) -> None:
+    running: dict[str, subprocess.Popen] = {}
+    try:
+        if not no_llbot and (llbot := start_llbot()) is not None:
+            running["LLBot"] = llbot
+        try:
+            if (tts := start_tts()) is not None:
+                running["TTS"] = tts
+        except (DeployError, OSError, ValueError) as exc:
+            notice(f"  可选 TTS 启动失败，继续启动机器人：{exc}")
+        bot = start_bot()
+        if bot is not None:
+            running["机器人"] = bot
+        if not running:
+            notice("没有需要启动的进程。")
+            return
+        notice("按 Ctrl+C 一起停止本脚本启动的进程。")
+        connection = None
+        deadline = time.monotonic() + 60
+        last_status_version = None
+        while True:
+            for name, process in list(running.items()):
+                code = process.poll()
+                if code is None:
+                    continue
+                if name == "TTS":
+                    notice(f"  可选 TTS 已退出（退出码 {code}），机器人继续运行。")
+                    del running[name]
+                else:
+                    raise DeployError(f"{name} 已退出（退出码 {code}），请看上面的日志")
+            if bot is not None:
+                try:
+                    stat = RUN_STATUS_PATH.stat()
+                    version = (stat.st_mtime_ns, stat.st_ino)
+                except OSError:
+                    version = None
+                if version is not None and version != last_status_version:
+                    launch_id = bot.deploy_launch_id
+                    # Windows' venv python.exe starts a separate Python process; correlate by launch ID.
+                    state = read_status(RUN_STATUS_PATH, expected_launch_id=launch_id)
+                    if state is not None:
+                        if connection is None:
+                            configure_llbot_onebot(state)
+                        if state.onebot_connected != connection:
+                            notice("  OneBot 已连接。" if state.onebot_connected else "  机器人已监听，等待 OneBot 连接。")
+                        connection = state.onebot_connected
+                        last_status_version = version
+                if connection is None and time.monotonic() >= deadline:
+                    raise DeployError("机器人未在 60 秒内报告可用的监听地址，请查看启动日志")
+            if not running:
+                return
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        notice("\n正在停止……")
+    finally:
+        for name, process in reversed(list(running.items())):
+            try:
+                _stop_process(process)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                notice(f"  无法清理 {name}，请检查进程：{exc}")
 
 
 # -------------------- 检查 --------------------
 
 
-def doctor() -> None:
+def _probe_llm(config) -> tuple[bool, str]:
+    from openai import OpenAI
+
+    try:
+        with OpenAI(api_key=config.api_key, base_url=config.base_url, timeout=10.0, max_retries=0) as client:
+            response = client.chat.completions.create(
+                model=config.model, messages=[{"role": "user", "content": "Reply OK."}], max_tokens=8,
+            )
+        return (True, "模型接受了聊天请求") if response.choices else (False, "模型未返回任何选项")
+    except Exception as exc:
+        # API exception messages may contain URL credentials or provider response bodies.
+        status = getattr(exc, "status_code", None)
+        return False, f"{type(exc).__name__}" + (f"（HTTP {status}）" if isinstance(status, int) else "")
+
+
+def doctor(*, probe_model: bool = False, no_llbot: bool = False) -> int:
     section("环境检查")
     checks: list[tuple[str, bool, str]] = []
 
@@ -1016,108 +1186,143 @@ def doctor() -> None:
     checks.append(("虚拟环境", VENV_PYTHON.is_file(), str(VENV_DIR)))
     checks.append(("依赖清单", REQUIREMENTS.is_file(), str(REQUIREMENTS)))
     checks.append(("配置文件", CONFIG_PATH.is_file(), str(CONFIG_PATH)))
-    checks.append(("人设文件", (ROOT / "persona.yaml").is_file(), str(ROOT / "persona.yaml")))
-    checks.append(
-        (
-            "本地向量模型",
-            (MODEL_DIR / "model_quantized.onnx").is_file() and (MODEL_DIR / "tokenizer.json").is_file(),
-            str(MODEL_DIR),
-        )
-    )
-    checks.append(("协议端", LLBOT_EXE.is_file(), str(LLBOT_EXE)))
+    persona_path = ROOT / "persona.yaml"
+    checks.append(("人设文件", persona_path.is_file(), str(persona_path)))
+    if not no_llbot:
+        checks.append(("协议端", LLBOT_EXE.is_file() or _llbot_webui_responds(), str(LLBOT_EXE)))
 
+    deps_ok = False
+    c = None
+    warnings = []
     if VENV_PYTHON.is_file():
-        result = subprocess.run(
-            [str(VENV_PYTHON), "-c", "import websockets, openai, yaml, pydantic, numpy, PIL"],
-            cwd=ROOT,
-            env=_utf8_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        checks.append(
-            (
-                "依赖可导入",
-                result.returncode == 0,
-                (result.stderr or "").strip().splitlines()[-1] if result.returncode and (result.stderr or "").strip() else "",
+        try:
+            result = subprocess.run(
+                [str(VENV_PYTHON), "-c", "import bot.onebot"],
+                cwd=ROOT, env=_utf8_env(), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             )
-        )
+            deps_ok = result.returncode == 0
+            lines = (result.stderr or "").strip().splitlines()
+            checks.append(("依赖可导入", deps_ok, lines[-1] if not deps_ok and lines else ""))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            checks.append(("依赖可导入", False, type(exc).__name__))
 
-    if CONFIG_PATH.is_file() and VENV_PYTHON.is_file():
-        probe_code = (
-            "import json; from bot.config import load_config; "
-            f"c = load_config({str(CONFIG_PATH)!r}); "
-            "print(json.dumps({'model': c.llm.model, 'owner_qq': c.onebot.owner_qq, 'api_key': c.llm.api_key, "
-            "'tts_enabled': c.tts.enabled, 'tts_provider': c.tts.provider, 'tts_base_url': c.tts.base_url}, ensure_ascii=False))"
-        )
-        cfg_res = subprocess.run(
-            [str(VENV_PYTHON), "-c", probe_code],
-            cwd=ROOT,
-            env=_utf8_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if cfg_res.returncode == 0:
-            c_info = json.loads(cfg_res.stdout)
-            placeholders: list[str] = []
-            if c_info["owner_qq"] == [123456789]:
-                placeholders.append("onebot.owner_qq 仍是示例值 123456789")
-            if c_info["api_key"] == "sk-your-api-key":
-                placeholders.append("llm.api_key 仍是示例占位符")
-            if placeholders:
-                checks.append(("配置已填写真实凭据", False, "；".join(placeholders) + "（请运行 python deploy.py setup 或编辑 config.yaml）"))
-            else:
-                checks.append(("配置校验通过", True, f"模型 {c_info['model']}，白名单 {c_info['owner_qq']}"))
-            if c_info["tts_enabled"]:
-                is_local, tts_port = _parse_local_port(c_info["tts_base_url"])
-                if is_local and tts_port is not None:
-                    online = is_port_listening(tts_port)
-                    detail = (
-                        f"{c_info['tts_provider']} 已在线（{c_info['tts_base_url']}）"
-                        if online
-                        else f"{c_info['tts_provider']} 未监听（{c_info['tts_base_url']}，请先启动或配置 tts.launch_cmd）"
-                    )
-                    checks.append(("本地语音服务", online, detail))
-                else:
-                    checks.append(("语音服务地址", True, f"{c_info['tts_provider']}（{c_info['tts_base_url']}）"))
+    if VENV_PYTHON.is_file() and persona_path.is_file():
+        try:
+            from bot.config import load_persona
+            load_persona(persona_path)
+        except (ImportError, OSError, ValueError):
+            checks.append(("人设校验", False, "无法读取或校验 persona.yaml"))
+    if VENV_PYTHON.is_file() and CONFIG_PATH.is_file():
+        try:
+            c = _load_runtime_config()
+            problems = []
+            if not any(x > 0 and x != 123456789 for x in c.onebot.owner_qq):
+                problems.append("onebot.owner_qq 未填写真实 QQ 号")
+            if c.llm.api_key.strip() in {"", "sk-your-api-key"}:
+                problems.append("llm.api_key 未填写实际凭据")
+            try:
+                parsed = urlparse(c.llm.base_url)
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0:
+                    problems.append("llm.base_url 不是有效的 HTTP(S) 地址")
+            except ValueError:
+                problems.append("llm.base_url 不是有效的 HTTP(S) 地址")
+            checks.append(("配置校验", not problems, "；".join(problems)))
+            if problems:
+                c = None
+        except (DeployError, ImportError, OSError) as exc:
+            checks.append(("配置校验", False, str(exc)))
+
+    if c is not None:
+        if c.embedding.enabled and c.embedding.provider == "local":
+            model_dir = CONFIG_PATH.parent / c.embedding.model_dir
+            required = [model_dir / name for name in ("model_quantized.onnx", "tokenizer.json")]
+            checks.append(("已启用的本地向量模型", all(p.is_file() and p.stat().st_size for p in required), str(model_dir)))
+        if c.tts.enabled:
+            try:
+                is_local, tts_port = _parse_local_port(c.tts.base_url)
+                if is_local and tts_port and not is_port_listening(tts_port, urlparse(c.tts.base_url).hostname):
+                    warnings.append("可选 TTS 尚未监听；如配置自动启动，请在 run 后复查")
+            except ValueError:
+                warnings.append("可选 TTS 地址无效")
+        status = read_status(RUN_STATUS_PATH, expected_host=c.onebot.host, expected_port=c.onebot.port)
+        if status is not None:
+            notice(f"  机器人 PID {status.pid}，监听 {status.host}:{status.port}；OneBot {'已连接' if status.onebot_connected else '未连接'}")
         else:
-            err_msg = (cfg_res.stderr or cfg_res.stdout or "").strip().splitlines()[-1]
-            checks.append(("配置校验通过", False, err_msg))
+            warnings.append("未确认机器人已监听，OneBot 连接未验证；启动后先在 QQ 发送 /使用菜单")
+            if c.onebot.port:
+                try:
+                    _check_bind(c.onebot.host, c.onebot.port)
+                except (OSError, DeployError) as exc:
+                    checks.append(("机器人监听地址", False, str(exc)))
+    if probe_model:
+        ok, detail = _probe_llm(c.llm) if c is not None and deps_ok else (False, "请先修复环境和配置")
+        checks.append(("对话模型请求", ok, detail))
 
     for name, ok, detail in checks:
-        mark = "OK  " if ok else "缺失"
+        mark = "OK" if ok else "失败"
         print(f"  [{mark}] {name}：{detail}")
+    for warning in warnings:
+        print(f"  [提示] {warning}")
 
     failed = [name for name, ok, _ in checks if not ok]
     if failed:
-        print()
-        print(f"还有 {len(failed)} 项没准备好：{'、'.join(failed)}")
-    else:
-        print()
-        print("全部就绪，可以运行 python deploy.py run 启动。")
+        print(f"\n还有 {len(failed)} 项没准备好：{'、'.join(failed)}")
+        return 1
+    print("\n本地启动条件已满足。" if not probe_model else "\n本地启动条件及对话模型探测通过。")
+    if not probe_model:
+        print("未请求模型 API；需要时运行 python deploy.py doctor --probe-model。")
+    return 0
 
 
 # -------------------- 入口 --------------------
 
 
-def setup() -> None:
-    setup_venv()
-    download_embedding_model()
-    install_llbot()
+def _in_project_venv() -> bool:
+    return Path(sys.prefix).resolve() == VENV_DIR.resolve()
+
+
+def _run_in_venv(*args: str) -> int:
+    process = subprocess.Popen([str(venv_python()), str(Path(__file__)), *args], cwd=ROOT, env=_utf8_env())
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        # Both consoles receive Ctrl+C. Unlike subprocess.run's exception path,
+        # let the child supervisor finish cleaning up the services it owns.
+        try:
+            process.wait(timeout=45)
+        except subprocess.TimeoutExpired:
+            notice("  虚拟环境进程未及时退出，正在停止。")
+            process.terminate()
+            process.wait(timeout=5)
+        return 130
+
+
+def _finish_setup(*, no_llbot: bool = False, force: bool = False) -> int:
     configure()
-    doctor()
-    print()
-    print("部署完成。第一次启动请运行：python deploy.py run")
+    if not no_llbot:
+        install_llbot(force=True) if force else install_llbot()
+    code = doctor(no_llbot=True) if no_llbot else doctor()
+    if code == 0:
+        command = "python deploy.py run" + (" --no-llbot" if no_llbot else "")
+        print(f"\n部署完成。第一次启动请运行：{command}")
+    return code
 
 
-def interactive_menu() -> None:
+def setup(*, no_llbot: bool = False, force: bool = False) -> int:
+    if sys.version_info < (3, 11):
+        raise DeployError("需要 Python 3.11 或更高版本")
+    setup_venv()
+    if not _in_project_venv():
+        flags = (["--no-llbot"] if no_llbot else []) + (["--force"] if force else [])
+        return _run_in_venv("_finish_setup", *flags)
+    return _finish_setup(no_llbot=no_llbot, force=force)
+
+
+def interactive_menu() -> int:
     choice = ask_choice(
         "请选择要执行的操作：",
         [
-            ("setup", "完整部署（准备环境、选择人设包、下载模型、填写配置）"),
+            ("setup", "最小部署（准备环境、填写基础配置、安装 QQ 协议端）"),
             ("run", "启动机器人与协议端"),
             ("persona", "管理或导入人设包（切换角色 / 导入 .zip / 校验模板）"),
             ("tts", "配置或部署语音回复（云端 API / 本地开源模型）"),
@@ -1125,17 +1330,34 @@ def interactive_menu() -> None:
             ("model", "只下载本地向量模型"),
         ],
     )
-    {
-        "setup": setup,
-        "run": run_both,
-        "persona": manage_persona,
-        "tts": configure_tts_only,
-        "doctor": doctor,
-        "model": download_embedding_model,
-    }[choice]()
+    return _dispatch(choice)
 
 
-def main() -> None:
+def _dispatch(command: str, *, extra=(), no_llbot=False, force=False, force_model=False, probe_model=False) -> int:
+    if command in {"_finish_setup", "run", "doctor", "tts", "persona"} and not _in_project_venv():
+        if VENV_PYTHON.is_file():
+            flags = (["--no-llbot"] if no_llbot else []) + (["--force"] if force else []) + (["--probe-model"] if probe_model else [])
+            return _run_in_venv(command, *extra, *flags)
+        if command != "doctor":
+            venv_python()  # raises the actionable missing-venv error
+    if command == "setup":
+        return setup(no_llbot=no_llbot, force=force)
+    if command == "_finish_setup":
+        return _finish_setup(no_llbot=no_llbot, force=force)
+    if command == "run":
+        run_both(no_llbot=no_llbot)
+    elif command == "doctor":
+        return doctor(probe_model=probe_model, no_llbot=no_llbot)
+    elif command == "model":
+        download_embedding_model(force=force or force_model)
+    elif command == "tts":
+        configure_tts_only()
+    elif command == "persona":
+        manage_persona(extra)
+    return 0
+
+
+def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     if hasattr(sys.stderr, "reconfigure"):
@@ -1144,37 +1366,35 @@ def main() -> None:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["setup", "run", "doctor", "model", "tts", "persona"],
+        choices=["setup", "run", "doctor", "model", "tts", "persona", "_finish_setup"],
         help="要执行的操作，省略时显示菜单",
     )
     parser.add_argument("extra", nargs="*", help="子命令附加参数（例如 persona validate <路径>）")
     parser.add_argument("--force", action="store_true", help="重新下载已经存在的模型与协议端")
     parser.add_argument("--force-model", action="store_true", help="只重新下载本地向量模型")
+    parser.add_argument("--probe-model", "--probe-llm", action="store_true", help="doctor 时发出一次对话模型请求")
+    parser.add_argument("--no-llbot", "--skip-llbot", action="store_true", help="使用自行管理的 OneBot 协议端")
     args = parser.parse_args()
+    if args.probe_model and args.command != "doctor":
+        parser.error("--probe-model 只能用于 doctor")
+    if args.force_model and args.command != "model":
+        parser.error("--force-model 只能用于 model")
 
     try:
-        if args.command == "setup":
-            setup()
-        elif args.command == "run":
-            run_both()
-        elif args.command == "doctor":
-            doctor()
-        elif args.command == "model":
-            download_embedding_model(force=args.force or args.force_model)
-        elif args.command == "tts":
-            configure_tts_only()
-        elif args.command == "persona":
-            manage_persona(args.extra)
-        else:
-            interactive_menu()
-    except DeployError as exc:
+        if args.command is None:
+            return interactive_menu()
+        return _dispatch(
+            args.command, extra=args.extra, force=args.force, force_model=args.force_model,
+            probe_model=args.probe_model, no_llbot=args.no_llbot,
+        )
+    except (DeployError, OSError, ImportError) as exc:
         print()
         print(f"部署失败：{exc}")
-        sys.exit(1)
+        return 1
     except KeyboardInterrupt:
         print("\n已取消。")
-        sys.exit(130)
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

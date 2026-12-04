@@ -89,10 +89,11 @@ stickers:
 tts:
   # 主动语音回复开关（对接本地开源 TTS 服务，拟人化自主触发；你明确要求发语音时必发）
   enabled: false
-  # 本地开源 TTS 服务协议：
+  # TTS 服务协议：
+  # "deepseek"：DeepSeek 官方 TTS（POST /v1/tools/tts，api_key 留空自动复用 llm.api_key，voice 选 stella / tide）
   # "gpt_sovits"：GPT-SoVITS api_v2.py（POST /tts，推荐，克隆真人/角色音色自然度高）
   # "fish_speech"：Fish-Speech / OpenAudio-S1-mini API（POST /v1/tts，中文口语极自然）
-  # "openai"：OpenAI 兼容 /v1/audio/speech（CosyVoice2 / IndexTTS 等封装服务）
+  # "openai"：OpenAI 兼容 /v1/audio/speech（硅基流动 CosyVoice2 / IndexTTS 等封装服务）
   provider: "gpt_sovits"
   base_url: "http://127.0.0.1:9880"
   api_key: ""
@@ -132,8 +133,10 @@ tts:
   #     prompt_text: "嗯……好困啊，不想动了。"
 
 proactive:
-  # 主动发消息（日程约定到点提醒 + 沉默超时自然问候）；NapCatQQ 未连接时不会调用模型
+  # 主动消息总开关（提醒 + 闲聊问候）；OneBot 未连接时不会调用模型
   enabled: true
+  # 仅控制未设置个人偏好时的闲聊问候，不影响提醒
+  greetings_enabled: true
   check_interval_seconds: 60
   # 免打扰时段（此期间不主动发闲聊问候；明确设定的日程提醒仍会按时触发）
   quiet_hours_start: 23
@@ -161,6 +164,8 @@ chat:
 memory:
   # SQLite 数据库文件路径
   db_path: "data/bot.db"
+  # shared: 保留当前 QQ 的共用记录；isolated: 按激活人设包 ID 单独记录
+  persona_scope: "shared"
   # 短期记忆：每次请求携带最近多少条消息（一问一答算 2 条）
   short_term_limit: 24
   # 每新增多少条未整理消息，在后台自动提取一次长期记忆
@@ -184,6 +189,13 @@ optimization:
   # 在线对话分层记忆预算：常驻核心画像 + 本轮话题召回
   core_memory_limit: 6
   recalled_memory_limit: 6
+  # 普通聊天按文本估算值去重及控制上下文；关闭后恢复原有组装方式
+  enable_context_budget: true
+  # 常规预算 / 较长消息、追问等复杂轮次的预算；均为软上限，不含图片
+  context_budget_tokens: 6000
+  context_extended_budget_tokens: 10000
+  # 本轮之外，至少保留最近多少个可用的完整历史轮次
+  context_protected_turns: 3
 
 growth:
   # 自主学习成长开关（表达习惯与专属梗学习 + 动态成长人格 + 定期反思精简）
