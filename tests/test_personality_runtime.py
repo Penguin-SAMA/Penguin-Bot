@@ -86,6 +86,18 @@ class PersonalityRuntimeTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(stats["greetings_sent"], 0)
 
+    async def test_feature_command_toggles_personality(self):
+        await self.peer.send_text("/功能 关闭 人格")
+        self.assertIn("已关闭", await self.peer.next_text(timeout=5))
+        self.assertFalse(self.bot.config.personality.enabled)
+        await self.peer.send_text("/人格")
+        self.assertIn("未启用", await self.peer.next_text(timeout=5))
+        await self.peer.send_text("/功能 开启 人格")
+        self.assertIn("已开启", await self.peer.next_text(timeout=5))
+        self.assertTrue(self.bot.config.personality.enabled)
+        await self.peer.send_text("/人格")
+        self.assertIn("人格属性", await self.peer.next_text(timeout=5))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ from websockets.asyncio.server import ServerConnection, serve
 
 from .chat_service import ChatService
 from .config import AppConfig, PersonaConfig, TTSConfig, TTSReference, load_config, load_persona
+from .config_edit import ConfigEditError, set_section_flag
 from .embedding import EmbeddingClient, build_embedding_client, embedding_signature, pack_embedding
 from .growth import GrowthManager, extract_and_strip_persona_tags
 from .images import download_image, to_vision_data_url
@@ -92,6 +93,8 @@ COMMAND_ALIASES: dict[str, str] = {
     "/愿望清单": "/wishes",
     "/人格": "/personality",
     "/属性": "/personality",
+    "/功能": "/features",
+    "/功能开关": "/features",
     "/成长": "/growth",
     "/成长档案": "/growth",
     "/反思": "/reflect",
@@ -223,6 +226,7 @@ HELP_TEXT = (
     "  /日记 [昨天|日期] - 查看角色睡前后台写的生活总结\n"
     "  /愿望 [加|完成|删 <内容或编号>] - 查看和管理角色的每周愿望清单\n"
     "  /人格 [重置] - 查看角色的人格属性、MBTI 与最近变化\n"
+    "  /功能 - 查看或开关生活模拟/人格属性（/功能 开启 生活|人格|全部）\n"
     "  /成长 - 查看成长特质、学到的梗与反思\n"
     "  /反思 - 立即触发一次深度反思与记忆精简\n"
     "  /人设要求 | /加要求 <内容> | /删要求 <编号> - 查看/增删你要求的人设调整\n"
@@ -537,7 +541,7 @@ class QQBotServer:
 
     async def _handle_command(self, user_id: int, parsed: ParsedMessage) -> None:
         cmd, arg = normalize_command(parsed.text)
-        exclusive = cmd in {"/pack", "/reload", "/kb"}
+        exclusive = cmd in {"/pack", "/reload", "/kb", "/features"}
         async with self._gate.write() if exclusive else self._gate.read():
             if user_id not in self.owner_ids():
                 return
@@ -662,6 +666,9 @@ class QQBotServer:
             if arg.strip() in {"重置", "reset"}:
                 return self.personality.reset(now, uid)
             return self.personality.format_report(now, uid)
+
+        if cmd == "/features":
+            return self._feature_command(arg)
 
         if cmd == "/memory":
             if arg and not re.fullmatch(r"[1-9][0-9]{0,8}", arg):
@@ -995,6 +1002,59 @@ class QQBotServer:
         else:
             lines.append(f"personas/ 目录下暂未发现人设包（可参考 personas/AGENT_PROMPT_人设卡制作规范.md 制作）。")
         return "\n".join(lines)
+
+    def _feature_status(self) -> str:
+        life = "已开启" if self.config.life.enabled else "已关闭"
+        personality = "已开启" if self.config.personality.enabled else "已关闭"
+        lines = [
+            "功能开关：",
+            f"- 生活模拟：{life}",
+            f"- 人格属性：{personality}",
+            "发送 /功能 开启 生活 / 人格 / 全部，或 /功能 关闭 生活 / 人格 / 全部。",
+        ]
+        if not self.config.life.enabled:
+            lines.append("生活模拟关闭时，/生活、/日记、/愿望 不会工作。")
+        if not self.config.personality.enabled:
+            lines.append("人格属性关闭时，/人格 不会工作，语气也不会受属性影响。")
+        return "\n".join(lines)
+
+    def _feature_command(self, arg: str) -> str:
+        parts = arg.split()
+        if not parts:
+            return self._feature_status()
+        action = parts[0].lower()
+        if action not in {"开启", "关闭", "on", "off"}:
+            return "用法：/功能 [开启|关闭] <生活|人格|全部>"
+        targets = parts[1:]
+        if not targets:
+            return "用法：/功能 [开启|关闭] <生活|人格|全部>"
+        enabled = action in {"开启", "on"}
+        flags: dict[str, bool] = {}
+        for target in targets:
+            normalized = target.lower()
+            if normalized in {"生活", "生活模拟", "life"}:
+                flags["life"] = enabled
+            elif normalized in {"人格", "人格属性", "personality"}:
+                flags["personality"] = enabled
+            elif normalized in {"全部", "all"}:
+                flags["life"] = enabled
+                flags["personality"] = enabled
+            else:
+                return "不认识的功能名；可用：生活 / 人格 / 全部。"
+        try:
+            for section in flags:
+                set_section_flag(self.config_path, section, "enabled", flags[section])
+            new_config = load_config(self.config_path)
+        except ConfigEditError as exc:
+            return f"修改配置失败：{exc}\n可改用 python deploy.py features。"
+        except Exception as exc:
+            return f"修改配置后加载失败：{type(exc).__name__}。请检查 config.yaml 或重启机器人。"
+        self.config.life = new_config.life
+        self.config.personality = new_config.personality
+        self.life.update_config(new_config.life, self.config.calendar)
+        self.personality.update_config(new_config.personality)
+        changed = "、".join("生活模拟" if key == "life" else "人格属性" for key in flags)
+        return f"已{'开启' if enabled else '关闭'}：{changed}。\n{self._feature_status()}"
 
     async def _reload(self) -> str:
         new_config = load_config(self.config_path)
@@ -1625,8 +1685,8 @@ class QQBotServer:
         )
         if not self.config.life.enabled or not self.config.personality.enabled:
             logger.info(
-                "新功能未启用：运行 python deploy.py features 可选择开启生活模拟/人格属性，"
-                "或手动修改 config.yaml 后 /重载。"
+                "新功能未启用：在 QQ 里发送 /功能 开启 生活 或 /功能 开启 人格；"
+                "也可以运行 python deploy.py features 或手动修改 config.yaml 后 /重载。"
             )
         async with asyncio.TaskGroup() as tg:
             self._tg = tg
