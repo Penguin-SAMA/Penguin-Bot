@@ -1090,28 +1090,38 @@ def _collect_tts_config(
 
 
 def configure_features() -> None:
-    """单独升级配置并启用/关闭生活模拟与人格属性（无需重跑完整 setup）。"""
+    """按功能注册表升级配置并启用/关闭功能（无需重跑完整 setup）。"""
     if not CONFIG_PATH.is_file():
         raise DeployError(f"缺少 {CONFIG_PATH}，请先运行 python deploy.py setup")
-    section("新功能开关（生活模拟 / 人格属性）")
-    print("这两项默认关闭，避免更新后悄悄增加后台模型调用。")
-    print("开启后会写入带注释的完整配置，并保留你已有的设置。")
+    from bot.features import FEATURES, bulk_features, describe_toggle
+
+    section("功能开关")
+    print("开关会写入带注释的完整配置，并保留你已有的设置；修改前会备份 config.yaml.bak。")
     existing = read_existing_config()
-    values: dict[tuple[str, str], object] = {
-        ("life", "enabled"): ask_yes_no(
-            "启用生活模拟（每日计划、拖延/翘课、熬夜、后台日记）？",
-            default=_bool_default(existing, "life", "enabled", False),
-        ),
-        ("personality", "enabled"): ask_yes_no(
-            "启用人格属性（懒惰/外向/温柔等长期变化，以及生气/哄）？",
-            default=_bool_default(existing, "personality", "enabled", False),
-        ),
-    }
+    values: dict[tuple[str, str], object] = {}
+    core = [feature for feature in FEATURES if feature.id in {"life", "personality"}]
+    for feature in core:
+        values[(feature.section, feature.key)] = ask_yes_no(
+            f"启用{feature.label}？{describe_toggle(feature)}",
+            default=_bool_default(existing, feature.section, feature.key, feature.default),
+        )
+    core_ids = {feature.id for feature in core}
+    others = [feature for feature in bulk_features() if feature.id not in core_ids]
+    if others and ask_yes_no(
+        "是否同时调整其他已有功能开关（主动问候/成长/情绪/表情包/知识库）？",
+        default=False,
+    ):
+        for feature in others:
+            values[(feature.section, feature.key)] = ask_yes_no(
+                f"启用{feature.label}？{describe_toggle(feature)}",
+                default=_bool_default(existing, feature.section, feature.key, feature.default),
+            )
+        print("识图/语音/语义向量涉及额外配置或重启，请用 setup 或直接编辑 config.yaml。")
     write_config_yaml(values)
     print("配置已更新。重启机器人，或在 QQ 里发送 /重载 后生效。")
-    if not values[("life", "enabled")]:
+    if not values.get(("life", "enabled")):
         print("提示：生活模拟关闭时，/生活、/日记、/愿望 不会工作。")
-    if not values[("personality", "enabled")]:
+    if not values.get(("personality", "enabled")):
         print("提示：人格属性关闭时，/人格 不会工作，语气也不会受属性影响。")
 
 

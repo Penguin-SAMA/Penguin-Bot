@@ -98,6 +98,15 @@ class PersonalityRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.peer.send_text("/人格")
         self.assertIn("人格属性", await self.peer.next_text(timeout=5))
 
+    async def test_feature_command_can_toggle_other_flags(self):
+        await self.peer.send_text("/功能 开启 主动问候")
+        reply = await self.peer.next_text(timeout=5)
+        self.assertIn("已开启", reply)
+        self.assertTrue(self.bot.config.proactive.enabled)
+        await self.peer.send_text("/功能 关闭 主动问候")
+        self.assertIn("已关闭", await self.peer.next_text(timeout=5))
+        self.assertFalse(self.bot.config.proactive.enabled)
+
 
 if __name__ == "__main__":
     unittest.main()

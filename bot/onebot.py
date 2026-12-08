@@ -22,6 +22,7 @@ from .chat_service import ChatService
 from .config import AppConfig, PersonaConfig, TTSConfig, TTSReference, load_config, load_persona
 from .config_edit import ConfigEditError, set_section_flag
 from .embedding import EmbeddingClient, build_embedding_client, embedding_signature, pack_embedding
+from .features import bulk_features, describe_toggle, resolve_feature, status_lines, usage_text
 from .growth import GrowthManager, extract_and_strip_persona_tags
 from .images import download_image, to_vision_data_url
 from .knowledge import KnowledgeBase
@@ -226,7 +227,7 @@ HELP_TEXT = (
     "  /日记 [昨天|日期] - 查看角色睡前后台写的生活总结\n"
     "  /愿望 [加|完成|删 <内容或编号>] - 查看和管理角色的每周愿望清单\n"
     "  /人格 [重置] - 查看角色的人格属性、MBTI 与最近变化\n"
-    "  /功能 - 查看或开关生活模拟/人格属性（/功能 开启 生活|人格|全部）\n"
+    "  /功能 - 查看或开关功能（如 /功能 开启 生活 / 人格 / 知识库 / 全部）\n"
     "  /成长 - 查看成长特质、学到的梗与反思\n"
     "  /反思 - 立即触发一次深度反思与记忆精简\n"
     "  /人设要求 | /加要求 <内容> | /删要求 <编号> - 查看/增删你要求的人设调整\n"
@@ -668,7 +669,7 @@ class QQBotServer:
             return self.personality.format_report(now, uid)
 
         if cmd == "/features":
-            return self._feature_command(arg)
+            return await self._feature_command(arg)
 
         if cmd == "/memory":
             if arg and not re.fullmatch(r"[1-9][0-9]{0,8}", arg):
@@ -1004,57 +1005,77 @@ class QQBotServer:
         return "\n".join(lines)
 
     def _feature_status(self) -> str:
-        life = "已开启" if self.config.life.enabled else "已关闭"
-        personality = "已开启" if self.config.personality.enabled else "已关闭"
-        lines = [
-            "功能开关：",
-            f"- 生活模拟：{life}",
-            f"- 人格属性：{personality}",
-            "发送 /功能 开启 生活 / 人格 / 全部，或 /功能 关闭 生活 / 人格 / 全部。",
-        ]
+        lines = ["功能开关：", *status_lines(self.config), usage_text()]
+        lines.append("高级项（识图/语音/向量）可单独用 /功能 开启/关闭 <名称> 指定，切换后通常需要重启。")
         if not self.config.life.enabled:
             lines.append("生活模拟关闭时，/生活、/日记、/愿望 不会工作。")
         if not self.config.personality.enabled:
             lines.append("人格属性关闭时，/人格 不会工作，语气也不会受属性影响。")
         return "\n".join(lines)
 
-    def _feature_command(self, arg: str) -> str:
+    async def _feature_command(self, arg: str) -> str:
         parts = arg.split()
         if not parts:
             return self._feature_status()
         action = parts[0].lower()
         if action not in {"开启", "关闭", "on", "off"}:
-            return "用法：/功能 [开启|关闭] <生活|人格|全部>"
+            return usage_text()
         targets = parts[1:]
         if not targets:
-            return "用法：/功能 [开启|关闭] <生活|人格|全部>"
+            return usage_text()
         enabled = action in {"开启", "on"}
-        flags: dict[str, bool] = {}
+        picked: dict[str, object] = {}
         for target in targets:
-            normalized = target.lower()
-            if normalized in {"生活", "生活模拟", "life"}:
-                flags["life"] = enabled
-            elif normalized in {"人格", "人格属性", "personality"}:
-                flags["personality"] = enabled
-            elif normalized in {"全部", "all"}:
-                flags["life"] = enabled
-                flags["personality"] = enabled
-            else:
-                return "不认识的功能名；可用：生活 / 人格 / 全部。"
+            if target.lower() in {"全部", "all"}:
+                for feature in bulk_features():
+                    picked.setdefault(feature.id, feature)
+                continue
+            feature = resolve_feature(target)
+            if feature is None:
+                return f"不认识的功能：{target}\n{usage_text()}\n可发 /功能 查看全部开关。"
+            picked.setdefault(feature.id, feature)
         try:
-            for section in flags:
-                set_section_flag(self.config_path, section, "enabled", flags[section])
+            for feature in picked.values():
+                set_section_flag(self.config_path, feature.section, feature.key, enabled)
             new_config = load_config(self.config_path)
         except ConfigEditError as exc:
             return f"修改配置失败：{exc}\n可改用 python deploy.py features。"
         except Exception as exc:
             return f"修改配置后加载失败：{type(exc).__name__}。请检查 config.yaml 或重启机器人。"
-        self.config.life = new_config.life
-        self.config.personality = new_config.personality
-        self.life.update_config(new_config.life, self.config.calendar)
-        self.personality.update_config(new_config.personality)
-        changed = "、".join("生活模拟" if key == "life" else "人格属性" for key in flags)
-        return f"已{'开启' if enabled else '关闭'}：{changed}。\n{self._feature_status()}"
+        self.config = new_config
+        await self._apply_feature_runtime(list(picked.values()))
+        changed = "、".join(feature.label for feature in picked.values())
+        restart = [feature.label for feature in picked.values() if feature.restart_required]
+        note = f"\n以下功能切换后需要重启才能完全生效：{'、'.join(restart)}。" if restart else ""
+        return f"已{'开启' if enabled else '关闭'}：{changed}。{note}\n{self._feature_status()}"
+
+    async def _apply_feature_runtime(self, features: list) -> None:
+        for feature in features:
+            runtime = feature.runtime
+            if runtime == "life":
+                self.life.update_config(self.config.life, self.config.calendar)
+            elif runtime == "personality":
+                self.personality.update_config(self.config.personality)
+            elif runtime == "proactive":
+                self.proactive.update_config(self.config.proactive)
+            elif runtime == "growth":
+                self.growth.update_config(self.config.growth)
+            elif runtime == "emotion":
+                self.emotion.update_config(self.config.emotion)
+            elif runtime == "stickers":
+                self.stickers.update_config(self.config.stickers)
+                if self.config.stickers.enabled:
+                    try:
+                        self.stickers.scan_directory()
+                    except OSError as exc:
+                        logger.warning("表情包重新扫描失败：%s", type(exc).__name__)
+            elif runtime == "knowledge":
+                self.knowledge.update_config(self.config.knowledge)
+                if self.config.knowledge.enabled:
+                    try:
+                        await self.knowledge.sync(self.embedding)
+                    except Exception as exc:
+                        logger.warning("知识库同步失败：%s", type(exc).__name__)
 
     async def _reload(self) -> str:
         new_config = load_config(self.config_path)
