@@ -1136,6 +1136,10 @@ class QQBotServer:
 
         uid = str(user_id)
         logger.info("收到私聊 [%s] (图片=%d)", uid, len(parsed.image_urls))
+        is_command = parsed.text.startswith("/") and not parsed.image_urls
+        if not is_command and self._in_deep_sleep():
+            self._record_silent_message(user_id, parsed)
+            return
         if len(parsed.text) > MAX_INPUT_CHARS:
             self._spawn_request(lambda: self.send_private_msg(user_id, "这条消息太长了，请分成几条发送。"), "发送长度提示")
             return
@@ -1145,10 +1149,22 @@ class QQBotServer:
             if stk.enabled and stk.auto_steal and parsed.is_sticker_like:
                 self._spawn_request(lambda: self._auto_steal_sticker(parsed.image_urls[-1], parsed.text), "自动收藏表情")
 
-        if parsed.text.startswith("/") and not parsed.image_urls:
+        if is_command:
             self._spawn_request(lambda: self._handle_command(user_id, parsed), "命令", user_id)
             return
         self._enqueue_chat(user_id, parsed)
+
+    def _in_deep_sleep(self) -> bool:
+        try:
+            return self.life.in_deep_sleep(datetime.now())
+        except Exception as exc:
+            logger.warning("深度睡眠判断失败，按正常回复处理：%s", type(exc).__name__)
+            return False
+
+    def _record_silent_message(self, user_id: int, parsed: ParsedMessage) -> None:
+        """深度睡眠时只把消息记入对话，不生成也不发送回复。"""
+        self.memory.add_message(self.state_user_id(user_id), "user", parsed.text)
+        logger.info("深度睡眠中，已记录私聊但不回复 [%s]", user_id)
 
     def _enqueue_chat(self, user_id: int, parsed: ParsedMessage) -> None:
         uid = str(user_id)

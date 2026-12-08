@@ -416,6 +416,48 @@ class BehaviorAndWishTest(LifeTestBase):
         self.assertIn("study", messages[0]["content"])
 
 
+class DeepSleepTest(LifeTestBase):
+    def _engine(self, **overrides) -> LifeEngine:
+        life = {"enabled": True, "deep_sleep_enabled": True, **overrides}
+        return LifeEngine(
+            self.store,
+            LifeConfig(**life),
+            CalendarConfig(),
+            persona_provider=lambda: PERSONA,
+            persona_id_provider=lambda: "p1",
+            owner_ids=lambda: [1],
+            owner_uid=lambda qq: str(qq),
+            rng=random.Random(7),
+        )
+
+    def test_deep_sleep_only_inside_window_while_asleep(self) -> None:
+        engine = self._engine()
+        self.assertFalse(engine.in_deep_sleep(datetime(2026, 12, 7, 23, 30)))
+        self.assertTrue(engine.in_deep_sleep(datetime(2026, 12, 8, 1, 30)))
+        self.assertTrue(engine.in_deep_sleep(datetime(2026, 12, 8, 5, 0)))
+        self.assertFalse(engine.in_deep_sleep(datetime(2026, 12, 8, 6, 0)))
+        self.assertFalse(engine.in_deep_sleep(datetime(2026, 12, 8, 0, 30)))
+        self.assertIn("当前生效中", engine.format_status(datetime(2026, 12, 8, 2, 0)))
+
+    def test_window_may_cross_midnight(self) -> None:
+        engine = self._engine(deep_sleep_start="23:30", deep_sleep_end="02:00")
+        self.assertTrue(engine.in_deep_sleep(datetime(2026, 12, 7, 23, 45)))
+        self.assertTrue(engine.in_deep_sleep(datetime(2026, 12, 8, 1, 0)))
+        self.assertFalse(engine.in_deep_sleep(datetime(2026, 12, 8, 2, 30)))
+
+    def test_awake_or_disabled_never_deep_sleeps(self) -> None:
+        awake = self._engine(deep_sleep_start="10:00", deep_sleep_end="12:00")
+        self.assertFalse(awake.in_deep_sleep(datetime(2026, 12, 7, 11, 0)))
+        self.assertFalse(self._engine(deep_sleep_enabled=False).in_deep_sleep(datetime(2026, 12, 8, 2, 0)))
+        self.assertFalse(self._engine(enabled=False).in_deep_sleep(datetime(2026, 12, 8, 2, 0)))
+
+    def test_deep_sleep_clock_is_validated(self) -> None:
+        with self.assertRaises(ValueError):
+            LifeConfig(deep_sleep_start="03:00", deep_sleep_end="03:00")
+        with self.assertRaises(ValueError):
+            LifeConfig(deep_sleep_start="25:00")
+
+
 class PersonaValidationTest(unittest.TestCase):
     def test_routine_overlap_and_window_are_rejected(self) -> None:
         with self.assertRaises(ValueError):

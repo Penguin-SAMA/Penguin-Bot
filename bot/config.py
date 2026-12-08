@@ -322,6 +322,22 @@ class LifeConfig(_Section):
     # 多主人时用哪个 QQ 的聊天做总结；0 表示使用 owner_qq 第一个
     primary_owner: int = Field(default=0, ge=0)
     respond_while_asleep: Literal["groggy", "normal"] = "groggy"
+    # 深度睡眠：角色睡着且时间落在区间内时不回复私聊（消息照常记下，命令仍可用）
+    deep_sleep_enabled: bool = False
+    deep_sleep_start: str = "01:00"
+    deep_sleep_end: str = "06:00"
+
+    @field_validator("deep_sleep_start", "deep_sleep_end")
+    @classmethod
+    def _check_deep_sleep_clock(cls, value: str) -> str:
+        parse_clock(value)
+        return value
+
+    @model_validator(mode="after")
+    def _check_deep_sleep_window(self) -> LifeConfig:
+        if parse_clock(self.deep_sleep_start) == parse_clock(self.deep_sleep_end):
+            raise ValueError("life.deep_sleep_start 与 deep_sleep_end 不能相同")
+        return self
 
 
 class CalendarConfig(_Section):

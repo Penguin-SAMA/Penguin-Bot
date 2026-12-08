@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from .config import CalendarConfig, LifeConfig, PersonaConfig, RoutineSlot
+from .config import CalendarConfig, LifeConfig, PersonaConfig, RoutineSlot, parse_clock
 from .memory import MemoryStore
 from .schemas import LifePlan, LifePlanItem, LifeSummary
 
@@ -1072,6 +1072,20 @@ class LifeEngine:
             return 1.0
         return self.ensure_day(now).restedness
 
+    def in_deep_sleep(self, now: datetime) -> bool:
+        """角色睡着且时间落在深度睡眠区间内；此时不回复私聊。"""
+        config = self.config
+        if not (config.enabled and config.deep_sleep_enabled):
+            return False
+        day = self.ensure_day(now)
+        if not (now < day.wake_at or now >= day.sleep_at):
+            return False
+        minute = now.hour * 60 + now.minute
+        start, end = parse_clock(config.deep_sleep_start), parse_clock(config.deep_sleep_end)
+        if start < end:
+            return start <= minute < end
+        return minute >= start or minute < end
+
     def format_status(self, now: datetime) -> str:
         if not self.config.enabled:
             return "生活模拟当前未启用（config.yaml 里 life.enabled）。"
@@ -1097,6 +1111,11 @@ class LifeEngine:
             + (f"（近 7 天平均晚睡 {traits.avg_sleep_delay:g} 分钟）" if traits.avg_sleep_delay else ""),
             f"日记：{'已写' if summary else '未写'}",
         ]
+        if self.config.deep_sleep_enabled:
+            state = "当前生效中" if self.in_deep_sleep(now) else "当前未生效"
+            lines.append(
+                f"深度睡眠：{self.config.deep_sleep_start}-{self.config.deep_sleep_end} 睡着时不回复私聊（{state}）"
+            )
         if snapshot.items:
             status_label = {
                 "planned": "待办", "done": "完成", "skipped": "跳过", "postponed": "推迟", "missed": "错过",

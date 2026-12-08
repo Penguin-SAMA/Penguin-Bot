@@ -140,6 +140,32 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.peer.send_text("/愿望")
         self.assertIn("最近完成", await self.peer.next_text(timeout=5))
 
+    async def test_deep_sleep_records_chat_without_reply_but_keeps_commands(self):
+        now = datetime.now()
+        self.bot.life.ensure_day(now)
+        self.bot.life.store.update_day(
+            self.bot.life.persona_id, self.bot.life.resolve_day(now),
+            sleep_at=now - timedelta(hours=1), updated_at=now,
+        )
+        self.bot.config.life.deep_sleep_enabled = True
+        self.bot.config.life.deep_sleep_start = (now - timedelta(minutes=30)).strftime("%H:%M")
+        self.bot.config.life.deep_sleep_end = (now + timedelta(minutes=30)).strftime("%H:%M")
+        uid = self.bot.state_user_id(self.peer_id)
+
+        await self.peer.send_text("睡不着，在吗")
+        with self.assertRaises(TimeoutError):
+            await self.peer.next_action(timeout=1.5)
+        self.llm.chat.assert_not_awaited()
+        self.assertEqual(self.bot.memory.get_recent_messages(uid, limit=1)[0].content, "睡不着，在吗")
+
+        await self.peer.send_text("/使用菜单")
+        self.assertIn("使用菜单", await self.peer.next_text(timeout=5))
+
+        self.bot.config.life.deep_sleep_start = (now + timedelta(minutes=60)).strftime("%H:%M")
+        self.bot.config.life.deep_sleep_end = (now + timedelta(minutes=120)).strftime("%H:%M")
+        await self.peer.send_text("醒了")
+        self.assertEqual(await self.peer.next_text(timeout=5), "收到")
+
     @property
     def peer_id(self) -> int:
         return self.bot.config.onebot.owner_qq[0]

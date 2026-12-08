@@ -363,6 +363,13 @@ life:
   primary_owner: 0
   # 角色“睡着”时收到消息的回复方式：groggy=迷糊短回；normal=正常回复。
   respond_while_asleep: "groggy"
+  # 深度睡眠：角色睡着、且时间落在下面的区间内时，不回复你的私聊（消息照常记下，/ 命令仍可用）。
+  # 需要 life.enabled 为 true。区间可跨午夜，例如 start 23:00、end 06:00。
+  deep_sleep_enabled: false
+  # 深度睡眠开始时间（HH:MM，需加引号）。
+  deep_sleep_start: "01:00"
+  # 深度睡眠结束时间（HH:MM，需加引号）：之后按 respond_while_asleep 迷糊短回或正常回复。
+  deep_sleep_end: "06:00"
 
 # --------------------------------------------------------------------------
 # 人格属性（慢变量：随对话与日常行为缓慢变化）
