@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from .context_budget import estimate_text_tokens, plan_context
-from .prompt import build_chat_messages, build_dynamic_turn_context
+from .prompt import build_chat_messages, build_dynamic_turn_context, reply_style_instruction
 from .tts import user_requested_voice
 
 if TYPE_CHECKING:
@@ -61,9 +61,20 @@ class ChatService:
         if history and history[-1].id == message_id and history[-1].content != stored_text:
             history[-1] = replace(history[-1], content=stored_text)
         static_system = bot._static_prompt(uid)
-        emotion = bot.emotion.get_state(uid, now=now) if config.emotion.enabled else None
+        emotion = bot._emotion_state(uid, now)
+        life_context = bot.life_context(now)
+        comforted, _cleared = (
+            bot.personality.comfort(uid, user_text, now) if config.personality.enabled else (False, False)
+        )
+        if config.personality.enabled and not comforted:
+            bot.personality.maybe_trigger_from_user_text(uid, user_text, now)
+        personality_context = bot.personality_context(uid, now, comforted=comforted)
+        reply_style = bot.reply_style(now, uid)
         if opt.enable_context_budget:
-            overhead = build_dynamic_turn_context([], [], emotion, last_time, now)
+            overhead = build_dynamic_turn_context(
+                [], [], emotion, last_time, now,
+                life_context=life_context, personality_context=personality_context,
+            )
             protected_memories = 0
             if opt.enable_prompt_cache_layout:
                 for item in memories[:opt.core_memory_limit]:
@@ -82,11 +93,17 @@ class ChatService:
                 len(plan.kb_chunks), len(kb_chunks), len(image_data_urls),
             )
             history, memories, kb_chunks = plan.history, plan.memories, plan.kb_chunks
-        dynamic = build_dynamic_turn_context(memories, kb_chunks, emotion, last_time, now)
+        dynamic = build_dynamic_turn_context(
+            memories, kb_chunks, emotion, last_time, now,
+            life_context=life_context, personality_context=personality_context,
+        )
         messages = build_chat_messages(
             static_system=static_system, dynamic_ctx=dynamic, history=history,
             image_data_urls=image_data_urls, cache_layout=opt.enable_prompt_cache_layout,
+            turn_instruction=reply_style_instruction(reply_style),
         )
         raw_reply = await bot.llm.chat(messages)
-        await bot._deliver_model_reply(user_id, raw_reply, force_voice=user_requested_voice(user_text))
+        await bot._deliver_model_reply(
+            user_id, raw_reply, force_voice=user_requested_voice(user_text), reply_style=reply_style,
+        )
         bot._schedule_background_jobs(uid, user_id)

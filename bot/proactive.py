@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -20,7 +21,7 @@ class ProactiveTarget(Protocol):
 
     async def send_missed_reminders(self, user_id: int, items: list[ReminderItem]) -> None: ...
 
-    async def send_greeting(self, user_id: int) -> bool: ...
+    async def send_greeting(self, user_id: int, reason: str | None = None) -> bool: ...
 
 
 class ProactiveScheduler:
@@ -84,7 +85,11 @@ class ProactiveScheduler:
             return False
         if self.daily_count(user_id, now) >= self.config.max_daily_proactive:
             return False
-        last_time = self.memory.get_last_message_time(state_user_id or user_id)
+        lookup_user = state_user_id or user_id
+        if self.config.idle_reference == "user":
+            last_time = self.memory.get_last_user_message_time(lookup_user)
+        else:
+            last_time = self.memory.get_last_message_time(lookup_user)
         if last_time is None:
             return False
         if (now - last_time).total_seconds() / 3600.0 < self.config.min_idle_hours:
@@ -124,7 +129,15 @@ class ProactiveScheduler:
 
     # -------------------- 调度 --------------------
 
-    async def tick_once(self, now: datetime, target: ProactiveTarget) -> dict[str, int]:
+    async def tick_once(
+        self,
+        now: datetime,
+        target: ProactiveTarget,
+        *,
+        life_reason_provider: Callable[[int, datetime, int], str | None] | None = None,
+        life_enabled: bool = False,
+        greeting_allowed: Callable[[int], bool] | None = None,
+    ) -> dict[str, int]:
         stats = {"reminders_sent": 0, "missed_notified": 0, "greetings_sent": 0}
         if not self.config.enabled or not target.is_connected():
             return stats
@@ -171,10 +184,18 @@ class ProactiveScheduler:
         scope_user = getattr(target, "state_user_id", str)
         for owner in sorted(owners):
             uid = str(owner)
-            if not self.greeting_due(uid, now, state_user_id=scope_user(owner)):
+            if greeting_allowed is not None and not greeting_allowed(owner):
                 continue
+            reason = None
+            if life_reason_provider is not None:
+                reason = life_reason_provider(owner, now, self.daily_count(uid, now))
+            if reason is None:
+                if life_enabled:
+                    continue
+                if not self.greeting_due(uid, now, state_user_id=scope_user(owner)):
+                    continue
             try:
-                sent = await target.send_greeting(owner)
+                sent = await target.send_greeting(owner, reason)
             except sqlite3.Error:
                 raise
             except Exception as exc:

@@ -11,7 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -24,15 +24,19 @@ from .embedding import EmbeddingClient, build_embedding_client, embedding_signat
 from .growth import GrowthManager, extract_and_strip_persona_tags
 from .images import download_image, to_vision_data_url
 from .knowledge import KnowledgeBase
+from .life import LifeEngine
 from .llm import LLMClient
 from .memory import DeletionKind, DeletionSnapshot, MemoryItem, MemoryStore, ReminderItem, scoped_user_id
 from .model_usage import chat_request_purpose
 from .onebot_transport import OneBotActionError, OneBotTransport
 from .persona_pack import activate_pack, discover_packs, read_active_pack, recover_pack_activation
+from .personality import PersonalityManager, extract_and_strip_sulk_tag
 from .proactive import ProactiveScheduler
 from .prompt import (
     CATEGORY_LABELS,
     build_dynamic_turn_context,
+    build_life_plan_messages,
+    build_life_summary_messages,
     build_memory_extraction_messages,
     build_proactive_messages,
     build_reflection_messages,
@@ -81,6 +85,13 @@ COMMAND_ALIASES: dict[str, str] = {
     "/数据说明": "/privacy",
     "/状态": "/status",
     "/心情": "/status",
+    "/生活": "/life",
+    "/今天": "/life",
+    "/日记": "/diary",
+    "/愿望": "/wishes",
+    "/愿望清单": "/wishes",
+    "/人格": "/personality",
+    "/属性": "/personality",
     "/成长": "/growth",
     "/成长档案": "/growth",
     "/反思": "/reflect",
@@ -208,6 +219,10 @@ HELP_TEXT = (
     "  /数据说明 - 查看保存及发送到模型的数据范围\n"
     "🌱 心情与自主成长\n"
     "  /状态 - 查看当前心情、精力与内心独白\n"
+    "  /生活 - 查看角色今天的作息、计划与完成情况\n"
+    "  /日记 [昨天|日期] - 查看角色睡前后台写的生活总结\n"
+    "  /愿望 [加|完成|删 <内容或编号>] - 查看和管理角色的每周愿望清单\n"
+    "  /人格 [重置] - 查看角色的人格属性、MBTI 与最近变化\n"
     "  /成长 - 查看成长特质、学到的梗与反思\n"
     "  /反思 - 立即触发一次深度反思与记忆精简\n"
     "  /人设要求 | /加要求 <内容> | /删要求 <编号> - 查看/增删你要求的人设调整\n"
@@ -256,6 +271,23 @@ class QQBotServer:
         self.tts = build_tts_client(self._tts_for_pack(self.config.tts, active_pack), self.config.llm.api_key)
         self.growth = GrowthManager(self.memory.conn, self.config.growth)
         self.proactive = ProactiveScheduler(self.memory, self.config.proactive)
+        self.life = LifeEngine(
+            self.memory,
+            self.config.life,
+            self.config.calendar,
+            persona_provider=lambda: self.persona,
+            persona_id_provider=lambda: self._persona_id,
+            owner_ids=lambda: list(self.config.onebot.owner_qq),
+            owner_uid=self.state_user_id,
+            mood_provider=self._life_mood,
+            personality_provider=lambda: self.personality.scores() if self.config.personality.enabled else {},
+        )
+        self.personality = PersonalityManager(
+            self.memory.conn,
+            self.config.personality,
+            persona_provider=lambda: self.persona,
+            persona_id_provider=lambda: self._persona_id,
+        )
 
         self._tg: asyncio.TaskGroup | None = None
         # 监听开始后设置；listen_port 为实际监听端口（配置端口为 0 时由系统分配）
@@ -275,6 +307,7 @@ class QQBotServer:
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._summary_locks: dict[str, asyncio.Lock] = {}
         self._reflect_locks: dict[str, asyncio.Lock] = {}
+        self._life_locks: dict[str, asyncio.Lock] = {}
 
     @staticmethod
     def _build_embedding(config: AppConfig) -> EmbeddingClient | None:
@@ -372,9 +405,15 @@ class QQBotServer:
             await self.send_private_image(user_id, b64_data)
             logger.info("发送表情包 [%s]: %s (标签=%s)", user_id, item.filename, sticker_tag)
 
-    async def _send_reply_with_rhythm(self, user_id: int, reply: str, sticker_tag: str | None) -> None:
+    async def _send_reply_with_rhythm(
+        self, user_id: int, reply: str, sticker_tag: str | None, reply_style: str | None = None,
+    ) -> None:
         chat = self.config.chat
         chunks = split_reply_text(reply, chat.max_reply_chunks) if chat.split_reply else [reply]
+        if len(chunks) > 1 and reply_style != "burst" and (
+            reply_style in {"one", "tiny"} or random.random() < chat.merge_chunks_probability
+        ):
+            chunks = ["\n".join(chunks)]
         for idx, chunk in enumerate(chunks):
             if idx > 0:
                 delay = random.uniform(chat.typing_delay_min, chat.typing_delay_max) + min(len(chunk) * 0.03, 1.0)
@@ -397,13 +436,15 @@ class QQBotServer:
         *,
         force_voice: bool = False,
         proactive: bool = False,
+        reply_style: str | None = None,
     ) -> str:
         """剥离状态、表情包与语音标记、更新情绪并发送，发送成功后写入对话记录。"""
         uid = self.state_user_id(user_id)
         now = datetime.now()
         if self.config.emotion.enabled:
             reply = self.emotion.parse_and_apply_reply(uid, raw_reply, now=now)
-            current_emotion: str | None = self.emotion.get_state(uid, now=now).emotion_label
+            state = self._emotion_state(uid, now)
+            current_emotion: str | None = None if state is None else state.emotion_label
         else:
             reply = raw_reply
             current_emotion = None
@@ -411,8 +452,14 @@ class QQBotServer:
         reply, sticker_tag = extract_and_strip_sticker_tag(reply)
         reply, wants_voice, voice_emotion = extract_and_strip_voice_tag(reply)
         reply, new_persona_rules = extract_and_strip_persona_tags(reply)
+        reply, sulk_reason = extract_and_strip_sulk_tag(reply)
         if not reply:
             raise RuntimeError("模型回复去掉状态与功能标记后没有正文")
+
+        if self.config.personality.enabled and sulk_reason:
+            self.personality.trigger_sulk(uid, sulk_reason, now)
+        elif self.config.personality.enabled and self.config.emotion.enabled:
+            self.personality.maybe_trigger_from_emotion(uid, state.emotion_label, state.mood, now)
 
         if self.config.growth.enabled and new_persona_rules:
             for rule in new_persona_rules:
@@ -432,11 +479,11 @@ class QQBotServer:
             logger.info("已发送语音 [%s] (情绪=%s)", user_id, chosen_emotion or "默认")
             if self.config.tts.send_text_alongside:
                 await asyncio.sleep(random.uniform(0.3, 0.8))
-                await self._send_reply_with_rhythm(user_id, reply, sticker_tag)
+                await self._send_reply_with_rhythm(user_id, reply, sticker_tag, reply_style)
             else:
                 await self._optional_sticker(user_id, sticker_tag)
         else:
-            await self._send_reply_with_rhythm(user_id, reply, sticker_tag)
+            await self._send_reply_with_rhythm(user_id, reply, sticker_tag, reply_style)
 
         self.memory.add_message(uid, "assistant", reply)
         logger.info("已回复私聊 [%s]", user_id)
@@ -560,7 +607,61 @@ class QQBotServer:
         if cmd == "/status":
             if not self.config.emotion.enabled:
                 return "情绪状态机当前未启用。"
-            return self.emotion.format_status(uid, self.persona.name, now=datetime.now())
+            now = datetime.now()
+            return self.emotion.format_status(
+                uid, self.persona.name, now=now, restedness=self._restedness(now),
+            )
+
+        if cmd == "/life":
+            if not self.config.life.enabled:
+                return "生活模拟当前未启用（config.yaml 里 life.enabled）。"
+            now = datetime.now()
+            if arg in {"重试", "retry"}:
+                return self.life.retry(now)
+            return self.life.format_status(now)
+
+        if cmd == "/diary":
+            now = datetime.now()
+            target = arg.strip()
+            if target in {"昨天", "yesterday"}:
+                target = self.life.resolve_day(now - timedelta(days=1))
+            elif target and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", target):
+                return "用法：/日记 [昨天|YYYY-MM-DD]"
+            return self.life.format_diary(target or None, now)
+
+        if cmd == "/wishes":
+            if not self.config.life.enabled:
+                return "生活模拟当前未启用（config.yaml 里 life.enabled）。"
+            now = datetime.now()
+            parts = arg.split(maxsplit=1)
+            action = parts[0] if parts else ""
+            value = parts[1].strip() if len(parts) > 1 else ""
+            if action in {"加", "add"}:
+                if not value:
+                    return "用法：/愿望 加 周末去吃拉面"
+                wish_id = self.life.add_wish(value, now)
+                return f"已加入愿望清单（#{wish_id}）：{value}" if wish_id else "这条愿望已经在清单里了。"
+            if action in {"完成", "done"}:
+                if not value.isdigit():
+                    return "用法：/愿望 完成 <编号>"
+                ok = self.life.complete_wish(int(value), now)
+                return f"已标记愿望 #{value} 完成。" if ok else f"没找到未完成的愿望 #{value}。"
+            if action in {"删", "delete", "del"}:
+                if not value.isdigit():
+                    return "用法：/愿望 删 <编号>"
+                ok = self.life.delete_wish(int(value))
+                return f"已删除愿望 #{value}。" if ok else f"没找到愿望 #{value}。"
+            if action:
+                return "用法：/愿望 [加 <内容>|完成 <编号>|删 <编号>]"
+            return self.life.format_wishes(now)
+
+        if cmd == "/personality":
+            if not self.config.personality.enabled:
+                return "人格属性当前未启用（config.yaml 里 personality.enabled）。"
+            now = datetime.now()
+            if arg.strip() in {"重置", "reset"}:
+                return self.personality.reset(now, uid)
+            return self.personality.format_report(now, uid)
 
         if cmd == "/memory":
             if arg and not re.fullmatch(r"[1-9][0-9]{0,8}", arg):
@@ -600,6 +701,8 @@ class QQBotServer:
             return (
                 "对话和长期记忆会保存在机器人所在设备。聊天、历史和召回片段会发给配置的对话模型；"
                 "开启识图后图片会发给对话模型或视觉服务；启用远程向量或云语音时，相关文本也会发往对应服务。"
+                "生活模拟开启后，当天作息计划、聊天摘要会发给模型用于生成计划和睡前日记，日记与愿望只保存在本地，不会主动发送。"
+                "人格属性与怒气状态也只保存在本地。"
                 "\n/清空对话 只重置短期上下文；/删除数据 可删除所选本地记录，不删除 QQ 或模型服务已接收的数据。"
             )
 
@@ -696,15 +799,18 @@ class QQBotServer:
             }
             if arg not in kinds:
                 return "用法：/删除数据 <历史|记忆|全部>。范围仅为当前 QQ 和记录模式。"
-            snapshot = self.memory.snapshot_deletion(uid, kinds[arg])
-            if not (snapshot.message_count or snapshot.memory_count or snapshot.reflection_count):
+            kind = kinds[arg]
+            snapshot = self.memory.snapshot_deletion(uid, kind)
+            life_count = self.life.count_summaries() if self.config.life.enabled and kind != "long_term" else 0
+            if not (snapshot.message_count or snapshot.memory_count or snapshot.reflection_count) and not life_count:
                 self._pending_deletions.pop(user_id, None)
                 return "所选范围内没有可删除的记录。"
             token = secrets.token_hex(4)
             self._pending_deletions[user_id] = (uid, token, time.monotonic() + 120, snapshot)
+            life_note = f"以及由聊天生成的 {life_count} 篇生活日记。" if life_count else ""
             return (
                 f"将删除当前记录范围内的 {snapshot.message_count} 条对话、"
-                f"{snapshot.memory_count} 条长期记忆和 {snapshot.reflection_count} 条反思摘要。"
+                f"{snapshot.memory_count} 条长期记忆和 {snapshot.reflection_count} 条反思摘要{life_note}"
                 f"\n如确认，请在 2 分钟内发送 /确认删除 {token}\n"
                 "不影响提醒、其他角色或平台副本。只删记忆时，保留的对话仍可能产生类似记忆。"
             )
@@ -718,10 +824,23 @@ class QQBotServer:
             if self._pending_deletions.get(user_id) is not pending or time.monotonic() >= pending[2]:
                 return "确认码无效或已过期，请重新预览。"
             counts = self.memory.apply_deletion(pending[3])
+            if counts is not None:
+                if pending[3].kind == "both":
+                    self.life.purge_all()
+                    self.personality.purge_all()
+                elif pending[3].kind == "chat":
+                    self.life.purge_derived()
+                    self.personality.clear_sulk(pending[0])
             self._pending_deletions.pop(user_id, None)
         if counts is None:
             return "确认已失效，请重新预览。"
-        return f"已删除 {counts['messages']} 条对话和 {counts['memories']} 条长期记忆。"
+        extra = ""
+        if pending[3].kind != "long_term":
+            if self.config.life.enabled:
+                extra += "；由聊天生成的生活日记、角色记忆与愿望也已清理。"
+            if self.config.personality.enabled:
+                extra += "；当前用户的怒气状态也已清理。" if pending[3].kind == "chat" else "；人格属性与怒气也已重置。"
+        return f"已删除 {counts['messages']} 条对话和 {counts['memories']} 条长期记忆{extra}"
 
     async def _run_kb_command(self, arg: str) -> str:
         if not self.config.knowledge.enabled:
@@ -916,6 +1035,8 @@ class QQBotServer:
         self.emotion.update_config(new_config.emotion)
         self.growth.update_config(new_config.growth)
         self.proactive.update_config(new_config.proactive)
+        self.life.update_config(new_config.life, new_config.calendar)
+        self.personality.update_config(new_config.personality)
         await self._close_clients(*old_clients)
         return (
             f"配置已重载，当前人格为 {self.persona.name}，模型为 {self.config.llm.model}。"
@@ -1015,6 +1136,9 @@ class QQBotServer:
             enable_voice=self.config.tts.enabled,
             persona_rules=persona_rules,
             enable_persona_adapt=self.config.growth.enabled,
+            routine=self.persona.routine,
+            temperament=self.persona.temperament,
+            enable_personality=self.config.personality.enabled,
         )
 
     async def _generate_and_send_reply(self, user_id: int, user_text: str, image_urls: list[str]) -> None:
@@ -1024,6 +1148,67 @@ class QQBotServer:
     def state_user_id(self, user_id: int) -> str:
         role = self._persona_id if self.config.memory.persona_scope == "isolated" else None
         return scoped_user_id(user_id, role)
+
+    # -------------------- 生活模拟 --------------------
+
+    def _restedness(self, now: datetime) -> float:
+        return self.life.restedness(now) if self.config.life.enabled else 1.0
+
+    def _life_mood(self) -> tuple[float, float] | None:
+        if not self.config.emotion.enabled:
+            return None
+        owner = self.life.primary_owner
+        if not owner:
+            return None
+        state = self.emotion.get_state(self.state_user_id(owner), now=datetime.now())
+        return state.mood, state.energy
+
+    def _emotion_state(self, uid: str, now: datetime):
+        if not self.config.emotion.enabled:
+            return None
+        return self.emotion.get_state(uid, now=now, restedness=self._restedness(now))
+
+    def life_context(self, now: datetime) -> str | None:
+        if not self.config.life.enabled:
+            return None
+        try:
+            return self.life.format_context(now)
+        except Exception as exc:
+            logger.warning("生活上下文生成失败：%s", type(exc).__name__)
+            return None
+
+    def personality_context(self, uid: str, now: datetime, comforted: bool = False) -> str | None:
+        if not self.config.personality.enabled:
+            return None
+        try:
+            return self.personality.prompt_context(uid, now, comforted=comforted)
+        except Exception as exc:
+            logger.warning("人格上下文生成失败：%s", type(exc).__name__)
+            return None
+
+    def reply_style(self, now: datetime, uid: str | None = None) -> str:
+        weights = self.config.chat.reply_style_weights
+        styles = list(weights)
+        style = random.choices(styles, weights=[weights[item] for item in styles], k=1)[0]
+        if self.config.personality.enabled:
+            style = self.personality.adjust_style(style, user_id=uid)
+        if self.config.life.enabled and self.config.emotion.enabled:
+            owner = self.life.primary_owner
+            if owner:
+                try:
+                    state = self._emotion_state(self.state_user_id(owner), now)
+                    snapshot = self.life.snapshot(now)
+                    if snapshot.asleep and self.config.life.respond_while_asleep == "groggy":
+                        style = "one"
+                    elif state is not None and (state.mood < 15 or state.energy < 10):
+                        style = "tiny"
+                    elif state is not None and (state.mood < 30 or state.energy < 25):
+                        style = "one"
+                    elif snapshot.availability == "busy" and style == "burst":
+                        style = "one"
+                except Exception as exc:
+                    logger.debug("回复风格采样失败：%s", type(exc).__name__)
+        return style
 
     async def query_embedding(self, text: str):
         if self.embedding is None:
@@ -1070,17 +1255,23 @@ class QQBotServer:
             uid, query, opt.core_memory_limit + opt.recalled_memory_limit, query_vec
         )
 
-    async def _generate_proactive(self, user_id: int, reminder_content: str | None) -> str:
+    async def _generate_proactive(
+        self, user_id: int, reminder_content: str | None, reason: str | None = None,
+    ) -> str:
         uid = self.state_user_id(user_id)
         now = datetime.now()
         dynamic_ctx = build_dynamic_turn_context(
             memories=await self._proactive_memories(uid, reminder_content or "日常问候 近况"),
             kb_chunks=[],
-            emotion_state=self.emotion.get_state(uid, now=now) if self.config.emotion.enabled else None,
+            emotion_state=self._emotion_state(uid, now),
             last_msg_time=self.memory.get_last_message_time(uid),
             now=now,
+            life_context=self.life_context(now),
+            personality_context=self.personality_context(uid, now),
         )
-        messages = build_proactive_messages(self._static_prompt(uid), dynamic_ctx, reminder_content)
+        messages = build_proactive_messages(
+            self._static_prompt(uid), dynamic_ctx, reminder_content, reason,
+        )
         with chat_request_purpose("proactive_greeting" if reminder_content is None else "proactive_reminder"):
             return await self.llm.chat(messages)
 
@@ -1095,7 +1286,7 @@ class QQBotServer:
                 await self.send_private_msg(user_id, f"提醒：{content}")
                 return
             logger.info("发送日程提醒 [%s]", user_id)
-            await self._deliver_model_reply(user_id, raw_reply, proactive=True)
+            await self._deliver_model_reply(user_id, raw_reply, proactive=True, reply_style="one")
 
     async def send_missed_reminders(self, user_id: int, items: list[ReminderItem]) -> None:
         lines = ["我刚才不在线，错过了这些提醒："]
@@ -1105,25 +1296,201 @@ class QQBotServer:
             await self.send_private_msg(user_id, text)
             self.memory.add_message(self.state_user_id(user_id), "assistant", text)
 
-    async def send_greeting(self, user_id: int) -> bool:
+    async def send_greeting(self, user_id: int, reason: str | None = None) -> bool:
         async with self._lock(self._chat_locks, str(user_id)):
-            raw_reply = await self._generate_proactive(user_id, None)
-            if raw_reply.strip().upper().startswith("SKIP"):
+            raw_reply = await self._generate_proactive(user_id, None, reason)
+            cleaned = re.sub(r"<s[^>]*>", "", raw_reply).strip()
+            if cleaned.upper().startswith("SKIP"):
                 logger.info("模型决定本次不主动打扰 [%s]", user_id)
                 return False
-            await self._deliver_model_reply(user_id, raw_reply, proactive=True)
+            await self._deliver_model_reply(user_id, raw_reply, proactive=True, reply_style="one")
             return True
+
+    def _life_reason(self, user_id: int, now: datetime, sent_today: int) -> str | None:
+        if not self.config.life.enabled:
+            return None
+        uid = str(user_id)
+        if not self.proactive.greetings_enabled(uid):
+            return None
+        skip_until = self.proactive.skip_until(uid)
+        if skip_until is not None and skip_until > now:
+            return None
+        lookup_uid = self.state_user_id(user_id)
+        last_user = self.memory.get_last_user_message_time(lookup_uid)
+        return self.life.proactive_opportunity(
+            now,
+            last_user,
+            sent_today=sent_today,
+            max_daily=self.config.proactive.max_daily_proactive,
+            min_idle_hours=self.config.proactive.min_idle_hours,
+            quiet=self.proactive.is_quiet_hour(now.hour),
+        )
 
     async def _proactive_loop(self) -> None:
         while True:
             await asyncio.sleep(self.config.proactive.check_interval_seconds)
             try:
+                now = datetime.now()
                 async with self._gate.read():
-                    await self.proactive.tick_once(datetime.now(), self)
+                    await self.proactive.tick_once(
+                        now, self,
+                        life_reason_provider=self._life_reason,
+                        life_enabled=self.config.life.enabled,
+                        greeting_allowed=lambda owner: not self.personality.suppresses_proactive(
+                            self.state_user_id(owner), now
+                        ),
+                    )
             except sqlite3.Error:
                 raise
             except Exception as exc:
                 logger.warning("主动消息本轮失败：%s", type(exc).__name__)
+
+    # -------------------- 生活模拟后台任务 --------------------
+
+    def _spawn_life(self, coro: Any, name: str) -> None:
+        async def run() -> None:
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("%s失败：%s", name, type(exc).__name__)
+
+        try:
+            self._spawn(run())
+        except RuntimeError:
+            logger.debug("%s未启动：服务尚未运行", name)
+
+    async def _life_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.config.life.check_interval_seconds)
+            if not self.config.life.enabled:
+                continue
+            try:
+                now = datetime.now()
+                async with self._gate.read():
+                    tick = self.life.tick(now)
+                for event in tick.events:
+                    if event.kind == "sleep_delay":
+                        logger.info("生活记录：决定晚睡 %s", event.detail)
+                    elif event.item is not None:
+                        logger.info("生活记录：%s「%s」", event.kind, event.item.title)
+                    self.personality.apply_life_event(
+                        event.kind,
+                        event.item.kind if event.item is not None else "",
+                        now,
+                        event.detail,
+                    )
+                if tick.plan_needed:
+                    self._spawn_life(self._run_life_plan(now), "生活计划")
+                if tick.summary_needed:
+                    self._spawn_life(self._run_life_summary(now, tick.summary_day), "生活总结")
+                self.life.prune(now)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("生活循环本轮失败：%s", type(exc).__name__)
+
+    async def _run_life_plan(self, now: datetime) -> None:
+        persona_id = self._persona_id
+        epoch = self._runtime_epoch
+        async with self._lock(self._life_locks, f"life-plan:{persona_id}:{self.life.resolve_day(now)}"):
+            day = self.life.claim_plan(now)
+            if day is None:
+                return
+            try:
+                diary, intents, unfinished = self.life.plan_history(now)
+                traits = self.life.effective_traits(now)
+                wishes = self.life.open_wishes()
+                personality_scores = self.personality.scores(now) if self.config.personality.enabled else None
+                messages = build_life_plan_messages(
+                    self.persona,
+                    day.day_kind,
+                    now,
+                    day_label=self.life.day_label(day.day),
+                    procrastination=traits.procrastination,
+                    forgetfulness=traits.forgetfulness,
+                    night_owl=traits.night_owl_probability,
+                    personality=personality_scores,
+                    wishes=wishes,
+                    yesterday_diary=diary,
+                    tomorrow_intent=intents,
+                    unfinished=unfinished,
+                    recent_life=self.life.recent_life(now),
+                    life_memories=self.life.life_memories(),
+                    chat_digest=self.life.chat_digest(day.day, now),
+                    max_items=self.config.life.max_plan_items,
+                )
+                with chat_request_purpose("life_plan"):
+                    plan = await self.llm.plan_day(messages, self.config.life.plan_model)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("生活计划生成失败：%s", type(exc).__name__)
+                self.life.fail_plan(persona_id, day.day, datetime.now())
+                return
+            if self._runtime_epoch != epoch:
+                self.life.fail_plan(persona_id, day.day, datetime.now())
+                return
+            if not self.life.finish_plan(persona_id, day.day, plan, datetime.now()):
+                logger.warning("生活计划结果已过期或角色已切换，已丢弃 [%s %s]", persona_id, day.day)
+
+    async def _run_life_summary(self, now: datetime, day_key: str | None = None) -> None:
+        persona_id = self._persona_id
+        epoch = self._runtime_epoch
+        lock_day = day_key or self.life.resolve_day(now)
+        async with self._lock(self._life_locks, f"life-summary:{persona_id}:{lock_day}"):
+            day = self.life.claim_summary(now, day_key)
+            if day is None:
+                return
+            try:
+                items = self.life.summary_items(day.day)
+                status_labels = {"planned": "没做", "done": "完成", "skipped": "跳过", "missed": "错过", "postponed": "推迟"}
+                items_text = "\n".join(
+                    f"- {item.planned_start:%H:%M}-{item.planned_end:%H:%M} {item.title}"
+                    f"（{status_labels.get(item.status, item.status)}）"
+                    for item in items
+                )
+                owner = self.life.primary_owner
+                emotion_line = "平静"
+                if self.config.emotion.enabled and owner:
+                    state = self._emotion_state(self.state_user_id(owner), now)
+                    if state is not None:
+                        emotion_line = f"情绪「{state.emotion_label}」，心情 {state.mood:.0f}，精力 {state.energy:.0f}"
+                _, intents, _ = self.life.plan_history(now, day.day)
+                wishes = self.life.open_wishes()
+                personality_scores = self.personality.scores(now) if self.config.personality.enabled else None
+                messages = build_life_summary_messages(
+                    self.persona,
+                    day.day,
+                    day.day_kind,
+                    day_label=self.life.day_label(day.day),
+                    wake_at=day.wake_at,
+                    sleep_at=day.sleep_at,
+                    sleep_delay_min=day.sleep_delay_min,
+                    items_text=items_text,
+                    chat_digest=self.life.chat_digest(day.day, day.sleep_at),
+                    emotion_line=emotion_line,
+                    yesterday_intent=intents,
+                    wishes=wishes,
+                    personality=personality_scores,
+                    now=now,
+                )
+                with chat_request_purpose("life_summary"):
+                    summary = await self.llm.summarize_day(messages, self.config.life.summary_model)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("生活总结生成失败：%s", type(exc).__name__)
+                self.life.fail_summary(persona_id, day.day, datetime.now())
+                return
+            if self._runtime_epoch != epoch:
+                self.life.fail_summary(persona_id, day.day, datetime.now())
+                return
+            if not self.life.save_summary(persona_id, day.day, summary, datetime.now()):
+                logger.warning("生活总结结果已过期或角色已切换，已丢弃 [%s %s]", persona_id, day.day)
+                return
+            self.personality.apply_summary_deltas(summary.personality_deltas, datetime.now())
 
     # -------------------- 后台记忆整理与反思 --------------------
 
@@ -1259,6 +1626,7 @@ class QQBotServer:
         async with asyncio.TaskGroup() as tg:
             self._tg = tg
             tg.create_task(self._proactive_loop())
+            tg.create_task(self._life_loop())
             async with serve(
                 self._ws_handler, onebot.host, onebot.port, process_request=self.transport.process_request
             ) as server:
