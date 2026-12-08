@@ -17,6 +17,7 @@ from typing import Any
 
 from .config import CalendarConfig, LifeConfig, PersonaConfig, RoutineSlot, parse_clock
 from .memory import MemoryStore
+from .personality import greeting_multiplier
 from .schemas import LifePlan, LifePlanItem, LifeSummary
 
 logger = logging.getLogger(__name__)
@@ -150,15 +151,15 @@ class LifeTick:
     plan_needed: bool = False
     summary_needed: bool = False
     summary_day: str | None = None
-    snapshot: LifeSnapshot | None = None
     events: list[LifeEvent] = field(default_factory=list)
 
 
 class LifeStore:
     """生活状态持久化；只负责 SQL，不做概率决策。"""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, now_fn: Callable[[], datetime] = datetime.now) -> None:
         self._conn = conn
+        self._now = now_fn
         with self._conn:
             self._conn.executescript(
                 """
@@ -273,7 +274,8 @@ class LifeStore:
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:
             return
-        updates["updated_at"] = updates.get("updated_at", _iso(datetime.now()))
+        if "updated_at" not in updates:
+            updates["updated_at"] = self._now()
         for key in ("sleep_at", "updated_at"):
             value = updates.get(key)
             if isinstance(value, datetime):
@@ -555,23 +557,6 @@ class LifeStore:
                 (persona_id, persona_id, limit),
             )
 
-    def count_summaries(self, persona_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM life_summaries WHERE persona_id = ?", (persona_id,)
-        ).fetchone()
-        return 0 if row is None else int(row["n"])
-
-    def purge_all(self, persona_id: str) -> None:
-        with self._conn:
-            for table in ("life_items", "life_summaries", "life_memories", "life_wishes", "life_days"):
-                self._conn.execute(f"DELETE FROM {table} WHERE persona_id = ?", (persona_id,))
-
-    def purge_derived(self, persona_id: str) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM life_summaries WHERE persona_id = ?", (persona_id,))
-            self._conn.execute("DELETE FROM life_memories WHERE persona_id = ?", (persona_id,))
-            self._conn.execute("DELETE FROM life_wishes WHERE persona_id = ?", (persona_id,))
-
     # -------------------- row mapping --------------------
 
     @staticmethod
@@ -624,7 +609,7 @@ class LifeEngine:
         persona_id_provider: Callable[[], str],
         owner_ids: Callable[[], list[int]],
         owner_uid: Callable[[int], str],
-        mood_provider: Callable[[], tuple[float, float] | None] | None = None,
+        mood_provider: Callable[[datetime, bool, float], tuple[float, float] | None] | None = None,
         personality_provider: Callable[[], dict[str, float]] | None = None,
         now_fn: Callable[[], datetime] = datetime.now,
         rng: random.Random | None = None,
@@ -632,7 +617,7 @@ class LifeEngine:
         self.memory = memory
         self.config = config
         self.calendar = calendar
-        self.store = LifeStore(memory.conn)
+        self.store = LifeStore(memory.conn, now_fn=now_fn)
         self._persona_provider = persona_provider
         self._persona_id_provider = persona_id_provider
         self._owner_ids = owner_ids
@@ -730,13 +715,15 @@ class LifeEngine:
         wake_min = max(base_wake - 30, min(base_wake + 180, wake_min))
         wake_late = max(0, wake_min - base_wake)
         restedness = _clamp(1 - (delay / 180.0) * 0.6 - (wake_late / 120.0) * 0.4 + self.rng.uniform(-0.05, 0.05), 0.1, 1.0)
-        mood = self._mood_provider() if self._mood_provider is not None else None
+        wake_at, sleep_at = _dt_at(day_key, wake_min), _dt_at(day_key, base_sleep)
+        asleep = self._asleep_at(now, wake_at, sleep_at, previous)
+        mood = self._mood_provider(now, asleep, restedness) if self._mood_provider else None
         life_day = LifeDay(
             persona_id=persona_id,
             day=day_key,
             day_kind=self.day_kind(day_key),
-            wake_at=_dt_at(day_key, wake_min),
-            sleep_at=_dt_at(day_key, base_sleep),
+            wake_at=wake_at,
+            sleep_at=sleep_at,
             sleep_delay_min=0,
             restedness=round(restedness, 3),
             status="pending",
@@ -821,14 +808,12 @@ class LifeEngine:
         if impulse is not None:
             events.append(LifeEvent("impulse", impulse))
 
-        snapshot = self.snapshot(now)
         plan_needed = day.status == "pending" and now >= day.wake_at - timedelta(minutes=self.config.plan_lead_minutes)
         summary_day = self._due_summary_day(day, now)
         return LifeTick(
             plan_needed=plan_needed,
             summary_needed=summary_day is not None,
             summary_day=summary_day,
-            snapshot=snapshot,
             events=events,
         )
 
@@ -879,7 +864,7 @@ class LifeEngine:
             traits = self.effective_traits(now)
         mood, energy = 60.0, 70.0
         if self._mood_provider is not None:
-            snapshot = self._mood_provider()
+            snapshot = self._mood_provider(now, self.is_asleep(now, day), day.restedness)
             if snapshot is not None:
                 mood, energy = snapshot
         p_done = (
@@ -992,7 +977,7 @@ class LifeEngine:
     def snapshot(self, now: datetime) -> LifeSnapshot:
         day = self.ensure_day(now)
         items = self.store.get_items(day.persona_id, day.day)
-        asleep = now < day.wake_at or now >= day.sleep_at
+        asleep = self.is_asleep(now, day)
         current = next(
             (item for item in items if item.status == "planned" and item.planned_start <= now < item.planned_end),
             None,
@@ -1072,13 +1057,26 @@ class LifeEngine:
             return 1.0
         return self.ensure_day(now).restedness
 
+    @staticmethod
+    def _asleep_at(now: datetime, wake_at: datetime, sleep_at: datetime, previous: LifeDay | None) -> bool:
+        # 换日只换日记归属；昨天推迟到换日之后的入睡时间仍然有效。
+        if now < wake_at:
+            return previous is None or now >= previous.sleep_at
+        return now >= sleep_at
+
+    def is_asleep(self, now: datetime, day: LifeDay | None = None) -> bool:
+        day = day or self.ensure_day(now)
+        previous = None
+        if now < day.wake_at:
+            previous = self.store.get_day(day.persona_id, (_day_from_key(day.day) - timedelta(days=1)).isoformat())
+        return self._asleep_at(now, day.wake_at, day.sleep_at, previous)
+
     def in_deep_sleep(self, now: datetime) -> bool:
         """角色睡着且时间落在深度睡眠区间内；此时不回复私聊。"""
         config = self.config
         if not (config.enabled and config.deep_sleep_enabled):
             return False
-        day = self.ensure_day(now)
-        if not (now < day.wake_at or now >= day.sleep_at):
+        if not self.is_asleep(now):
             return False
         minute = now.hour * 60 + now.minute
         start, end = parse_clock(config.deep_sleep_start), parse_clock(config.deep_sleep_end)
@@ -1441,13 +1439,7 @@ class LifeEngine:
     # -------------------- 主动消息 --------------------
 
     def _proactive_multiplier(self) -> float:
-        values = self._personality_scores()
-        if not values:
-            return 1.0
-        multiplier = 1.0 + (values.get("sociability", 50) - 50) / 100 * 0.6 + (
-            values.get("clinginess", 50) - 50
-        ) / 100 * 0.4
-        return max(0.3, min(2.0, multiplier))
+        return greeting_multiplier(self._personality_scores())
 
     def proactive_opportunity(
         self,
@@ -1487,15 +1479,6 @@ class LifeEngine:
         removed = self.store.prune_items(persona_id, before)
         if removed:
             logger.info("生活明细清理 [%s] %d 条（早于 %s）", persona_id, removed, before)
-
-    def purge_all(self) -> None:
-        self.store.purge_all(self.persona_id)
-
-    def purge_derived(self) -> None:
-        self.store.purge_derived(self.persona_id)
-
-    def count_summaries(self) -> int:
-        return self.store.count_summaries(self.persona_id)
 
     def retry(self, now: datetime) -> str:
         """手动重试卡住/失败的计划或总结（调试用）。"""

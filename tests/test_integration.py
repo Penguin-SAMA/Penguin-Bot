@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import unittest
 from datetime import datetime, timedelta
@@ -28,6 +29,8 @@ PUBLIC_IMAGE_URL = "https://www.python.org/static/community_logos/python-logo-ma
 
 
 def setUpModule() -> None:
+    if os.environ.get("PENGUIN_TEST_OLLAMA") != "1":
+        raise unittest.SkipTest("真实模型集成测试：设置 PENGUIN_TEST_OLLAMA=1 后运行")
     ollama_ready()
 
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -16,7 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .config import PersonaConfig, load_config, load_persona
 from .knowledge import IGNORED_FILENAMES, SUPPORTED_EXTENSIONS, split_text_chunks
@@ -24,7 +26,9 @@ from .stickers import STICKER_EXTENSIONS, detect_image_extension
 
 VOICE_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac"}
 PERSONA_SUBDIR = "_persona"
-ACTIVE_PACK_FILE = "active_persona_pack.json"
+ACTIVE_PACK_FILE = "active_persona.json"
+_LEGACY_PACK_FILE = "active_persona_pack.json"
+LOCAL_ID = "@local"
 _ACTIVATION_JOURNAL = ".persona_pack_activation"
 _ACTIVATION_LOCK = ".persona_pack_activation.lock"
 
@@ -242,9 +246,36 @@ def dump_persona_yaml(persona: PersonaConfig) -> str:
 
 def read_active_pack(data_dir: Path) -> dict[str, Any] | None:
     meta_file = data_dir / ACTIVE_PACK_FILE
-    if not meta_file.is_file():
-        return None
-    return json.loads(meta_file.read_text(encoding="utf-8"))
+    legacy = not meta_file.exists()
+    if legacy:
+        meta_file = data_dir / _LEGACY_PACK_FILE
+        if not meta_file.exists():
+            return None
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict) or not isinstance(meta.get("id"), str) or not meta["id"]:
+        raise ValueError(f"活动人设记录缺少有效 id：{meta_file}")
+    if not legacy and meta.get("source") != ("local" if meta["id"] == LOCAL_ID else "pack"):
+        raise ValueError(f"活动人设记录的 source 和 id 不匹配：{meta_file}")
+    return meta
+
+
+def managed_persona_path(data_dir: Path) -> Path:
+    return data_dir / "active_persona" / "persona.yaml"
+
+
+def selected_persona_path(local: Path, data_dir: Path, active: dict | None) -> Path:
+    # A legacy pointer uses the installed local file until migration publishes the new pointer.
+    return managed_persona_path(data_dir) if active and active.get("source") == "pack" else local
+
+
+def check_local_persona(path: Path) -> tuple[bool, str]:
+    try:
+        persona = load_persona(path)
+    except ValidationError as exc:
+        return False, "；".join(f"{'.'.join(map(str, e['loc'])) or '顶层'}：{e['msg']}" for e in exc.errors())
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return False, str(exc)
+    return True, f"校验通过：{persona.name}（称呼：{persona.owner_call}）"
 
 
 @contextmanager
@@ -370,22 +401,69 @@ def _retire_journal(journal: Path, activation_id: str) -> None:
     shutil.rmtree(retired, ignore_errors=True)
 
 
-def _recover_locked(data_dir: Path, *, rollback: bool = False) -> bool:
+def _recover_locked(data_dir: Path, *, rollback: bool = False, local: Path | None = None) -> bool:
     journal = data_dir / _ACTIVATION_JOURNAL
     if not journal.exists():
         return False
     state = json.loads((journal / "journal.json").read_text(encoding="utf-8"))
     activation_id = state["activation_id"]
+    targets = state["targets"]
+    pointer = Path(targets[-1][0])
+    if (not isinstance(activation_id, str) or len(activation_id) != 32
+            or any(c not in "0123456789abcdef" for c in activation_id)
+            or pointer not in {data_dir / ACTIVE_PACK_FILE, data_dir / _LEGACY_PACK_FILE}):
+        raise ValueError(f"人设事务不属于当前目录，请保留日志并在原安装目录恢复：{journal}")
     try:
-        active = read_active_pack(data_dir)
+        active = json.loads(pointer.read_text(encoding="utf-8")) if pointer.exists() else None
     except (UnicodeError, json.JSONDecodeError):
         # A damaged legacy pointer cannot be this transaction's atomic publication.
         active = None
-    if rollback or not isinstance(active, dict) or active.get("activation_id") != activation_id:
+    undo = rollback or not isinstance(active, dict) or active.get("activation_id") != activation_id
+    legacy = pointer.name == _LEGACY_PACK_FILE
+    if legacy:
+        # Old releases put the user's root manuscript FIRST in a five-target journal.
+        # It may have been hand-edited since the crash. Never replay a write/delete
+        # against it, even when the previous journal says it was absent.
+        manuscript = Path(targets[0][0])
+        if len(targets) != 5 or not manuscript.is_absolute() or manuscript.name != "persona.yaml":
+            raise ValueError(f"无法识别的旧人设事务，请保留备份：{journal}")
+        old_kind = targets[0][1]
+        if old_kind not in {"file", "absent"}:
+            raise ValueError(f"旧人设原稿不是普通文件：{journal}")
+        previous = _backup_manuscript(journal / "backup-0", data_dir) if old_kind == "file" else None
+    protected = {p.resolve() for p in (local, manuscript if legacy else None) if p is not None}
+    if "local" in state:
+        protected.add(Path(state["local"]).resolve())
+    for path, _ in targets[1 if legacy else 0:]:
+        target = Path(path).resolve()
+        if any(target.is_relative_to(p) or p.is_relative_to(target) for p in protected):
+            raise ValueError(f"恢复路径与本地人设重叠；已保留事务日志：{path}")
+    if undo:
         # Restore the old pointer first, so an interruption during rollback is
         # recovered as a rollback rather than as an already committed switch.
-        for index, (path, kind) in reversed(list(enumerate(state["targets"]))):
+        for index, (path, kind) in reversed(list(enumerate(targets))):
+            if legacy and index == 0:
+                continue
             _restore_target(Path(path), journal / f"backup-{index}", kind)
+    if legacy:
+        # Complete migration inside the still-live legacy journal. A second crash
+        # repeats this operation against the same immutable backups.
+        meta = json.loads(pointer.read_text(encoding="utf-8")) if pointer.exists() else {"id": LOCAL_ID}
+        if meta["id"] == LOCAL_ID:
+            new_meta = {"id": LOCAL_ID, "source": "local"}
+        else:
+            source = previous if undo else manuscript
+            if source is None:
+                raise ValueError(f"旧人设包缺少已安装副本；请保留事务日志：{journal}")
+            backup, managed, new_meta = _legacy_pack_copy(source, data_dir, meta)
+            if managed.resolve() in protected:
+                raise ValueError("受管副本不能覆盖本地人设")
+            managed.parent.mkdir(parents=True, exist_ok=True)
+            _install_target(managed, backup)
+        candidate = journal / "migrated.json.new"
+        _write_json(candidate, {**new_meta, "activation_id": activation_id})
+        os.replace(candidate, data_dir / ACTIVE_PACK_FILE)
+        _sync_directory(data_dir)
     _retire_journal(journal, activation_id)
     return True
 
@@ -404,12 +482,141 @@ def recover_pack_activation(data_dir: Path) -> bool:
 
 
 @contextmanager
+def _publish_targets(
+    data_dir: Path, installs: list[tuple[Path, Path]], meta: dict[str, Any],
+    *, local: Path, commit_indexes: Callable[[], None] | None = None,
+) -> Iterator[None]:
+    """Journal only managed targets; publish the pointer after the caller has indexed them."""
+    activation_id = meta["activation_id"] = uuid4().hex
+    pointer = data_dir / ACTIVE_PACK_FILE
+    targets = [target for target, _ in installs] + [pointer]
+    for index, target in enumerate(targets):
+        resolved = target.resolve()
+        if any(resolved.is_relative_to(other) or other.is_relative_to(resolved)
+               for other in (local.resolve(), *(p.resolve() for p in targets[:index]))):
+            raise ValueError(f"受管理的人设资源目录不能重叠或覆盖本地人设: {target}")
+        if data_dir.is_relative_to(resolved):
+            raise ValueError(f"人设状态目录不能位于被替换的资源内: {target}")
+    journal = data_dir / _ACTIVATION_JOURNAL
+    with tempfile.TemporaryDirectory(prefix=f"{journal.name}.prep-", dir=data_dir) as prep:
+        prepared = Path(prep)
+        entries = []
+        for index, target in enumerate(targets):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            entries.append((str(target), _backup_target(target, prepared / f"backup-{index}")))
+        _write_json(prepared / "journal.json", {"activation_id": activation_id, "targets": entries, "local": str(local.resolve())})
+        _write_json(prepared / "active.json.new", meta)
+        _sync_directory(prepared)
+        os.replace(prepared, journal)
+
+    try:
+        _sync_directory(data_dir)
+        for target, staged in installs:
+            _install_target(target, staged)
+        yield
+        os.replace(journal / "active.json.new", pointer)
+        if commit_indexes is not None:
+            commit_indexes()
+    except BaseException:
+        _recover_locked(data_dir, rollback=True)
+        raise
+    try:
+        _sync_directory(data_dir)
+        _retire_journal(journal, activation_id)
+    except OSError:
+        pass  # The committed pointer is authoritative. Startup will retire the journal.
+
+
+def _write_if_missing(content: bytes, dest: Path) -> None:
+    """Publish a complete file exclusively, never truncating an existing user file."""
+    if dest.exists():
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tempname = tempfile.mkstemp(dir=dest.parent)
+    temp = Path(tempname)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            # Windows rename fails if dest exists; POSIX rename would overwrite it.
+            if os.name == "nt":
+                temp.rename(dest)
+            else:
+                os.link(temp, dest)
+        except FileExistsError:
+            return
+        _sync_directory(dest.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _backup_manuscript(source: Path, data_dir: Path) -> Path:
+    content = source.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    backup = data_dir / "backups" / f"persona.yaml.{digest}"
+    if backup.parent.exists():
+        _reject_link(backup.parent)
+    if backup.exists():
+        _reject_link(backup)
+    _write_if_missing(content, backup)
+    if backup.read_bytes() != content:
+        raise ValueError(f"人设备份与原稿不一致，已停止迁移：{backup}")
+    return backup
+
+
+def _legacy_pack_copy(source: Path, data_dir: Path, legacy: dict) -> tuple[Path, Path, dict]:
+    # ZIP source may no longer exist. Keep installed bytes, owner overrides and voice paths.
+    managed = managed_persona_path(data_dir)
+    if managed.parent.exists():
+        _reject_link(managed.parent)
+    backup = _backup_manuscript(source, data_dir)
+    persona = load_persona(backup)
+    return backup, managed, {**legacy, "source": "pack", "persona_name": persona.name, "owner_call": persona.owner_call}
+
+
+def _migrate_locked(local: Path, data_dir: Path) -> None:
+    if (data_dir / ACTIVE_PACK_FILE).exists() or not (data_dir / _LEGACY_PACK_FILE).exists():
+        return
+    legacy = read_active_pack(data_dir)
+    assert legacy is not None
+    installs = []
+    if legacy["id"] == LOCAL_ID:
+        meta = {"source": "local", "id": LOCAL_ID}
+    else:
+        backup, managed, meta = _legacy_pack_copy(local, data_dir, legacy)
+        installs.append((managed, backup))
+        logging.getLogger(__name__).info("已备份旧版已安装人设：%s；原本地人设文件保持不变", backup)
+    with _publish_targets(data_dir, installs, meta, local=local):
+        pass
+
+
+def _seed_local_if_missing(local: Path) -> None:
+    example = local.with_name("persona.example.yaml")
+    if local.name == "persona.yaml" and not local.exists() and example.is_file():
+        _write_if_missing(example.read_bytes(), local)
+
+
+def load_selected_persona(local: Path, data_dir: Path) -> tuple[PersonaConfig, dict[str, Any] | None]:
+    """Resolve the installed persona after crash recovery and one-time legacy migration."""
+    data_dir = data_dir.resolve()
+    with _lock_activation(data_dir):
+        _recover_locked(data_dir, local=local)
+        _migrate_locked(local, data_dir)
+        active = read_active_pack(data_dir)
+        _seed_local_if_missing(local)
+        return load_persona(selected_persona_path(local, data_dir, active)), active
+
+
+@contextmanager
 def activate_pack(
     source: str | Path,
     root_dir: Path,
     *,
     personas_dir: Path | None = None,
     owner_call: str | None = None,
+    local_persona_path: Path | None = None,
     knowledge_dir: Path | None = None,
     stickers_dir: Path | None = None,
     data_dir: Path | None = None,
@@ -427,31 +634,37 @@ def activate_pack(
     effective_kb = (knowledge_dir or (root_dir / "knowledge")).resolve()
     effective_stk = (stickers_dir or (root_dir / "stickers")).resolve()
     effective_data = (data_dir or (root_dir / "data")).resolve()
+    local = local_persona_path or root_dir / "persona.yaml"
 
     with _lock_activation(effective_data):
-        _recover_locked(effective_data)
-        candidate = tempfile.TemporaryDirectory(prefix="persona_candidate_")
-        with candidate as tmp:
+        _recover_locked(effective_data, local=local)
+        _migrate_locked(local, effective_data)
+        with tempfile.TemporaryDirectory(prefix="persona_candidate_") as tmp:
             staged = Path(tmp).resolve()
+            installs = [(effective_kb / PERSONA_SUBDIR, staged / "knowledge"),
+                        (effective_stk / PERSONA_SUBDIR, staged / "stickers")]
+            if str(source).strip() in {"本地", LOCAL_ID}:
+                # Validate before unmounting pack resources. Keep the last managed persona copy.
+                _seed_local_if_missing(local)
+                persona = load_persona(local)
+                result = AppliedPackResult(LOCAL_ID, "本地", persona.name, persona.owner_call, 0, 0, "", "", "zh", {})
+                with _publish_targets(effective_data, installs, {"source": "local", "id": LOCAL_ID},
+                                      local=local, commit_indexes=commit_indexes):
+                    yield result
+                return
             with open_pack_source(source, personas_dir=effective_personas) as pack_dir:
                 validated = _stage_pack(pack_dir, staged, owner_call)
             manifest = validated.manifest
             voices_dir = effective_data / "persona_voices"
-            if voices_dir.exists() or voices_dir.is_symlink():
-                _reject_link(voices_dir)
+            managed = managed_persona_path(effective_data)
+            for directory in (voices_dir, managed.parent):
+                if directory.exists() or directory.is_symlink():
+                    _reject_link(directory)
             voices_target = voices_dir / manifest.id
-            targets = (
-                root_dir / "persona.yaml",
-                effective_kb / PERSONA_SUBDIR,
-                effective_stk / PERSONA_SUBDIR,
-                voices_target,
-            )
-            for index, target in enumerate(targets):
-                if any(target.is_relative_to(other) or other.is_relative_to(target) for other in targets[:index]):
-                    raise ValueError(f"受管理的人设资源目录不能重叠: {target}")
+            installs.extend([(managed, staged / "persona.yaml"), (voices_target, staged / "voices")])
             result = _applied_result(validated, voices_target)
-            activation_id = uuid4().hex
             active_meta = {
+                "source": "pack",
                 "id": manifest.id,
                 "title": manifest.title,
                 "summary": manifest.summary,
@@ -461,44 +674,13 @@ def activate_pack(
                 "knowledge_count": result.knowledge_count,
                 "sticker_count": result.sticker_count,
                 "applied_at": datetime.now().isoformat(timespec="seconds"),
-                "activation_id": activation_id,
                 "default_voice_path": result.default_voice_path,
                 "default_prompt_text": result.default_prompt_text,
                 "default_prompt_lang": result.default_prompt_lang,
                 "emotion_refs": result.emotion_refs,
             }
-            journal = effective_data / _ACTIVATION_JOURNAL
-            with tempfile.TemporaryDirectory(prefix=f"{journal.name}.prep-", dir=effective_data) as prep:
-                prepared = Path(prep)
-                entries = []
-                for index, target in enumerate((*targets, effective_data / ACTIVE_PACK_FILE)):
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    entries.append((str(target), _backup_target(target, prepared / f"backup-{index}")))
-                _write_json(prepared / "journal.json", {"activation_id": activation_id, "targets": entries})
-                _write_json(prepared / "active.json.new", active_meta)
-                _sync_directory(prepared)
-                os.replace(prepared, journal)
-
-            try:
-                _sync_directory(effective_data)
-                for target, name in zip(targets, ("persona.yaml", "knowledge", "stickers", "voices"), strict=True):
-                    _install_target(target, staged / name)
-                candidate.cleanup()
+            with _publish_targets(effective_data, installs, active_meta, local=local, commit_indexes=commit_indexes):
                 yield result
-                os.replace(journal / "active.json.new", effective_data / ACTIVE_PACK_FILE)
-                if commit_indexes is not None:
-                    commit_indexes()
-            except BaseException:
-                _recover_locked(effective_data, rollback=True)
-                raise
-
-            # The pointer is already committed. Leave the journal for recovery
-            # if cleanup fails; do not report the committed activation as failed.
-            try:
-                _sync_directory(effective_data)
-                _retire_journal(journal, activation_id)
-            except OSError:
-                pass
 
 
 def _stage_pack(pack_dir: Path, staged: Path, owner_call: str | None) -> ValidatedPack:
@@ -591,13 +773,17 @@ def _cli_main(argv: list[str] | None = None) -> int:
     p_list.add_argument("--root", type=Path, default=Path.cwd())
     p_list.add_argument("--json", action="store_true")
 
+    p_check = sub.add_parser("check", help="只校验本地 persona.yaml，不切换活动人设")
+    p_check.add_argument("--root", type=Path, default=Path.cwd())
+    p_check.add_argument("--json", action="store_true")
+
     p_val = sub.add_parser("validate", help="严格校验指定目录或 .zip 人设包")
     p_val.add_argument("source", help="人设包 ID、目录路径或 .zip 文件路径")
     p_val.add_argument("--root", type=Path, default=Path.cwd())
     p_val.add_argument("--json", action="store_true")
 
     p_app = sub.add_parser("apply", help="校验并导入指定人设包")
-    p_app.add_argument("source", help="人设包 ID、目录路径或 .zip 文件路径")
+    p_app.add_argument("source", help="人设包 ID、目录、.zip 文件，或 本地 / @local")
     p_app.add_argument("--root", type=Path, default=Path.cwd())
     p_app.add_argument("--owner-call", default="")
     p_app.add_argument("--json", action="store_true")
@@ -605,6 +791,11 @@ def _cli_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     personas_dir = root / "personas"
+
+    if args.cmd == "check":
+        ok, detail = check_local_persona(root / "persona.yaml")
+        print(json.dumps({"ok": ok, "detail": detail}, ensure_ascii=False) if args.json else detail)
+        return 0 if ok else 1
 
     if args.cmd == "list":
         packs = discover_packs(personas_dir)

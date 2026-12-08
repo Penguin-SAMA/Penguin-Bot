@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import unittest
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -519,17 +520,42 @@ class DeployTests(unittest.TestCase):
             process.communicate(timeout=10)
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell integration")
-    def test_powershell_stops_on_setup_failure(self):
-        (self.root / "deploy.py").write_text("raise SystemExit(17)\n", encoding="utf-8")
+    def test_powershell_bootstraps_old_zip_then_stops_on_new_setup_failure(self):
+        project = self.root / "old ZIP"
+        project.mkdir()
+        (project / "deploy.py").write_text("raise SystemExit('old deploy executed!')\n", encoding="utf-8")
+        (project / "persona.yaml").write_bytes(b"# original\r\nname: mine\r\n")
+        sha = "a"*40
+        archive = self.root / "release.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            top = "Penguin-SAMA-Penguin-Bot-" + sha[:7] + "/"
+            for path in ("bot/__init__.py", "bot/updater.py", "bot/run_status.py"):
+                bundle.write(deploy.ROOT / path, top + path)
+            for path, content in {"main.py": "", "requirements.txt": "", "persona.example.yaml": "name: example",
+                                  "persona.yaml": "name: release", "deploy.py": "raise SystemExit(17)\n"}.items():
+                bundle.writestr(top + path, content)
         script = deploy.ROOT / "install.ps1"
         env = {k: v for k, v in os.environ.items() if k.upper() != "PATH"}
-        env.update(PENGUIN_BOT_DIR=str(self.root), PATH=f"{Path(sys.executable).parent};{os.environ['PATH']}")
+        env.update(PENGUIN_BOT_DIR=str(project), PATH=f"{Path(sys.executable).parent};{os.environ['PATH']}",
+                   GITHUB_TOKEN="not-a-token", PENGUIN_BOT_REPO="Penguin-SAMA/Penguin-Bot", PENGUIN_BOT_BRANCH="main",
+                   FAKE_ARCHIVE=str(archive), FAKE_SHA=sha, INSTALLER=str(script))
+        wrapper = """
+function Invoke-RestMethod { return @{sha=$env:FAKE_SHA} }
+function Invoke-WebRequest($Uri, $Headers, $OutFile, [switch]$UseBasicParsing) {
+    if (-not $Uri.EndsWith('/zipball/' + $env:FAKE_SHA)) { throw "unpinned URL" }
+    Copy-Item -LiteralPath $env:FAKE_ARCHIVE -Destination $OutFile
+}
+& $env:INSTALLER
+"""
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"deploy.py setup failed (exit code 17)", result.stderr)
+        self.assertEqual((project / "persona.yaml").read_bytes(), b"# original\r\nname: mine\r\n")
+        self.assertEqual(json.loads((project / ".update_state.json").read_bytes())["commit"], sha)
+        self.assertFalse(list(self.root.glob(".penguin-install-*")))
 
     def test_start_llbot_ensures_plugin_temp_dir(self):
         llbot_dir = self.root / "llbot"
@@ -540,3 +566,26 @@ class DeployTests(unittest.TestCase):
         self.override(deploy, "_llbot_webui_responds", lambda: True)
         deploy.start_llbot()
         self.assertTrue((llbot_data / "plugin-data" / "@luckylillia-dev+plugin-nt-protocol" / "temp").is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell integration")
+    def test_interrupted_initial_clone_is_not_published_as_existing_install(self):
+        project = self.root / "install"
+        wrapper = """
+function gh {
+    $cloneDir = $args[3]
+    New-Item -ItemType Directory -Force -Path $cloneDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $cloneDir "deploy.py"), "partial clone")
+    $global:LASTEXITCODE = 17
+}
+& $env:INSTALLER
+"""
+        env = {**os.environ, "GITHUB_TOKEN": "", "PENGUIN_BOT_DIR": str(project),
+               "INSTALLER": str(deploy.ROOT / "install.ps1")}
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"gh repo clone failed (exit code 17)", result.stderr)
+        self.assertFalse(project.exists())
+        self.assertFalse(list(self.root.glob(".penguin-install-*")))

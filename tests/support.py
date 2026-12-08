@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import io
 import json
 import shutil
+import tempfile
 import threading
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -37,8 +40,17 @@ def ollama_ready() -> None:
         raise RuntimeError(f"Ollama 缺少测试模型 {missing}，请先执行 ollama pull")
 
 
+@cache
+def _session_dir() -> Path:
+    # Concurrent discoveries must not delete each other's SQLite files.
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    path = Path(tempfile.mkdtemp(prefix="run-", dir=WORK_DIR))
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
 def fresh_dir(name: str) -> Path:
-    path = WORK_DIR / name
+    path = _session_dir() / name
     if path.exists():
         shutil.rmtree(path)
     path.mkdir(parents=True)
@@ -75,7 +87,7 @@ def write_config(directory: Path, **overrides: dict[str, Any]) -> Path:
 
 def write_persona(directory: Path) -> Path:
     path = directory / "persona.yaml"
-    shutil.copyfile(ROOT / "persona.yaml", path)
+    shutil.copyfile(ROOT / "persona.example.yaml", path)
     return path
 
 

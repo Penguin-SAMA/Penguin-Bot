@@ -449,7 +449,7 @@ def build_life_plan_messages(
     label = day_label or _DAY_KIND_LABELS.get(day_kind, day_kind)
     system_prompt = (
         f"你在为角色「{persona.name}」安排今天的私人日程，不是写给用户看的。\n"
-        "请严格输出 JSON 对象，字段为 items、wake_note、shareable、mood_note。\n"
+        "请严格输出 JSON 对象，只包含 items 字段。\n"
         "items 是数组，每项包含 title、start、end、kind、availability：\n"
         "- start/end 使用 H:MM 或 HH:MM，必须 end > start，且都在今天醒着的时间范围内；\n"
         "- kind 只能是 routine / work / study / hobby / chore / impulse，不要生成 promise；\n"

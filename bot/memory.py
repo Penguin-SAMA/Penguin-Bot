@@ -2,24 +2,23 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
-from typing import Literal
 
 import numpy as np
 
-from .embedding import cosine_scores, unpack_embedding
-from .growth import _REFLECTION_SCHEMA
+from .db_schema import REFLECTION_SCHEMA
+from .deletion import DeletionKind, RoleDeletion, memory_versions, role_generation_key
+from .retrieval import retrieval_scores
 from .schemas import MemoryOps
 
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CONTENT_CHARS = 12000
-DeletionKind = Literal["chat", "long_term", "both"]
 
 
 def scoped_user_id(user_id: int | str, persona_id: str | None) -> str:
@@ -41,6 +40,14 @@ class DeletionSnapshot:
     _message_id: int
     _memory_id: int
     _reflection_id: int
+    role: RoleDeletion | None = None
+    _memory_versions: frozenset[tuple[int, bytes]] | None = None
+
+    def counts(self) -> dict[str, int]:
+        counts = {"messages": self.message_count, "memories": self.memory_count, "reflections": self.reflection_count}
+        if self.role is not None:
+            counts.update((entry.table, entry.count) for entry in self.role.tables)
+        return counts
 
 
 @dataclass
@@ -73,27 +80,6 @@ class ReminderItem:
     content: str
     status: str
     created_at: datetime
-
-
-def _now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
-
-
-def extract_tokens(text: str) -> set[str]:
-    """轻量中英文分词（英文按词，中文按相邻两个字），用于关键词检索。"""
-    text = text.lower()
-    tokens: set[str] = set(re.findall(r"[a-z0-9_]{2,}", text))
-    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", text):
-        tokens.update(seg[i : i + 2] for i in range(len(seg) - 1))
-    return tokens
-
-
-def keyword_relevance(query_tokens: set[str], text: str) -> float:
-    """关键词重合度，取值 0~1，与余弦相似度处在同一量纲。"""
-    if not query_tokens:
-        return 0.0
-    overlap = len(query_tokens & extract_tokens(text))
-    return min(overlap, 4) / min(len(query_tokens), 4)
 
 
 def _row_to_message(r: sqlite3.Row) -> ChatMessage:
@@ -134,8 +120,9 @@ def _row_to_reminder(r: sqlite3.Row) -> ReminderItem:
 class MemoryStore:
     """单文件 SQLite 持久化：对话记录、长期记忆、日程提醒与全局元数据。"""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, now_fn: Callable[[], datetime] = datetime.now) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._now = now_fn
         self._conn = sqlite3.connect(db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -200,7 +187,7 @@ class MemoryStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
-                """ + _REFLECTION_SCHEMA
+                """ + REFLECTION_SCHEMA
             )
 
     def close(self) -> None:
@@ -232,8 +219,20 @@ class MemoryStore:
         """Check after all awaits and before the synchronous result write."""
         return self.get_generation(user_id) == generation
 
-    def snapshot_deletion(self, user_id: str, kind: DeletionKind) -> DeletionSnapshot:
-        """Preview exactly the still-existing IDs in this scope and selection."""
+    def get_life_generation(self, persona_id: str) -> int:
+        return self.get_generation(role_generation_key(persona_id))
+
+    def snapshot_deletion(
+        self, user_id: str, kind: DeletionKind, *, persona_id: str | None = None,
+    ) -> DeletionSnapshot:
+        """Read all domains from a single SQLite snapshot, without claiming a write lock."""
+        if self._conn.in_transaction:
+            return self._snapshot_deletion(user_id, kind, persona_id)
+        with self._conn:
+            self._conn.execute("BEGIN")
+            return self._snapshot_deletion(user_id, kind, persona_id)
+
+    def _snapshot_deletion(self, user_id: str, kind: DeletionKind, persona_id: str | None) -> DeletionSnapshot:
         if kind not in ("chat", "long_term", "both"):
             raise ValueError(f"Unknown deletion kind: {kind!r}")
         row = self._conn.execute(
@@ -260,6 +259,8 @@ class MemoryStore:
         return DeletionSnapshot(
             user_id, kind, row["generation"], row["message_count"], row["memory_count"],
             row["reflection_count"], row["message_id"], row["memory_id"], row["reflection_id"],
+            None if persona_id is None else RoleDeletion.capture(self._conn, persona_id, user_id, kind),
+            frozenset(memory_versions(self._conn, user_id, row["memory_id"])) if row["memory_id"] else None,
         )
 
     def apply_deletion(self, snapshot: DeletionSnapshot) -> dict[str, int] | None:
@@ -271,8 +272,17 @@ class MemoryStore:
         """
         user_id = snapshot.user_id
         with self._conn:
-            # Compare and bump in the first write, so even another connection
-            # cannot commit a deletion between the generation check and this one.
+            if not self._conn.in_transaction:
+                # Revalidate and delete in the same write transaction.
+                self._conn.execute("BEGIN IMMEDIATE")
+            if snapshot._memory_versions is not None and not snapshot._memory_versions.issuperset(
+                memory_versions(self._conn, user_id, snapshot._memory_id)
+            ):
+                # Missing/pruned IDs are harmless; an in-place edit isn't.
+                return None
+            if snapshot.role is not None:
+                if RoleDeletion.capture(self._conn, snapshot.role.persona_id, user_id, snapshot.kind) != snapshot.role:
+                    return None
             updated = self._conn.execute(
                 """
                 INSERT INTO deletion_generations (user_id, generation)
@@ -308,15 +318,24 @@ class MemoryStore:
                     """,
                     (user_id, snapshot._reflection_id),
                 )
-                self._conn.execute(
+                reflections = self._conn.execute(
                     "DELETE FROM reflections WHERE user_id = ? AND id <= ?",
                     (user_id, snapshot._reflection_id),
-                )
+                ).rowcount
             if snapshot.kind != "chat":
                 counts["memories"] = self._conn.execute(
                     "DELETE FROM memories WHERE user_id = ? AND id <= ?",
                     (user_id, snapshot._memory_id),
                 ).rowcount
+            if snapshot.role is not None:
+                counts["reflections"] = reflections if snapshot.kind != "long_term" else 0
+                counts.update(snapshot.role.delete(self._conn, user_id, snapshot.kind))
+                if snapshot.kind != "long_term":
+                    self._conn.execute(
+                        "INSERT INTO deletion_generations (user_id, generation) VALUES (?, 1) "
+                        "ON CONFLICT(user_id) DO UPDATE SET generation = generation + 1",
+                        (role_generation_key(snapshot.role.persona_id),),
+                    )
         return counts
 
     # -------------------- 对话记录 --------------------
@@ -325,7 +344,7 @@ class MemoryStore:
         with self._conn:
             cur = self._conn.execute(
                 "INSERT INTO messages (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (user_id, role, content[:MAX_MESSAGE_CONTENT_CHARS], _now_iso()),
+                (user_id, role, content[:MAX_MESSAGE_CONTENT_CHARS], self._now().isoformat(timespec="seconds")),
             )
         return int(cur.lastrowid)
 
@@ -512,13 +531,6 @@ class MemoryStore:
         ).fetchall()
         return [_row_to_memory(r) for r in rows]
 
-    def set_memory_embeddings(self, pairs: list[tuple[int, bytes]]) -> None:
-        with self._conn:
-            self._conn.executemany(
-                "UPDATE memories SET embedding = ? WHERE id = ?",
-                [(blob, mid) for mid, blob in pairs],
-            )
-
     def get_relevant_memories(
         self,
         user_id: str,
@@ -545,20 +557,12 @@ class MemoryStore:
         if not items:
             return []
 
-        if query_embedding is not None:
-            missing = [m.id for m in items if m.embedding is None]
-            if missing:
-                raise RuntimeError(f"长期记忆 {missing} 缺少向量，语义检索前必须先补算")
-            matrix = np.stack([unpack_embedding(m.embedding) for m in items])  # type: ignore[arg-type]
-            relevance = np.clip(cosine_scores(query_embedding, matrix), 0.0, 1.0).tolist()
-        else:
-            query_tokens = extract_tokens(query)
-            relevance = [keyword_relevance(query_tokens, m.content) for m in items]
+        relevance = retrieval_scores(query, query_embedding, [(m.content, m.embedding) for m in items])
 
-        now = datetime.now()
+        now = self._now()
         scored: list[tuple[float, MemoryItem]] = []
         for item, rel in zip(items, relevance):
-            score = item.importance * 1.5 + rel * 10.0
+            score = item.importance * 1.5 + max(0.0, min(1.0, rel)) * 10.0
             if item.category in ("profile", "preference"):
                 score += 1.2
             days_ago = max(0.0, (now - item.updated_at).total_seconds() / 86400.0)
@@ -636,7 +640,7 @@ class MemoryStore:
         embedding: bytes | None = None,
     ) -> int:
         with self._conn:
-            self._upsert_memory(user_id, category, content, importance, embedding, _now_iso())
+            self._upsert_memory(user_id, category, content, importance, embedding, self._now().isoformat(timespec="seconds"))
         row = self._conn.execute(
             "SELECT id FROM memories WHERE user_id = ? AND content = ?", (user_id, content)
         ).fetchone()
@@ -673,8 +677,8 @@ class MemoryStore:
         reminder_user_id 可指定提醒对应的真实 QQ，未指定时沿用 user_id。
         """
         stats = {"added": 0, "updated": 0, "deleted": 0, "reminders": 0}
-        now = _now_iso()
-        now_dt = datetime.now()
+        now_dt = self._now()
+        now = now_dt.isoformat(timespec="seconds")
 
         def vector_for(content: str) -> bytes | None:
             return None if embeddings is None else embeddings[content]
@@ -745,10 +749,11 @@ class MemoryStore:
         return True
 
     def add_reminder(self, user_id: str, remind_at: datetime, content: str) -> int:
-        if remind_at <= datetime.now():
+        now = self._now()
+        if remind_at <= now:
             raise ValueError(f"提醒时间 {remind_at} 已经过去")
         with self._conn:
-            self._insert_reminder(user_id, remind_at, content, _now_iso())
+            self._insert_reminder(user_id, remind_at, content, now.isoformat(timespec="seconds"))
         row = self._conn.execute(
             "SELECT id FROM reminders WHERE user_id = ? AND remind_at = ? AND content = ? AND status = 'pending'",
             (user_id, remind_at.replace(second=0, microsecond=0).isoformat(timespec="minutes"), content),

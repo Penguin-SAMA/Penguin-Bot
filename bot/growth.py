@@ -3,35 +3,16 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
 from .config import GrowthConfig
+from .db_schema import REFLECTION_SCHEMA
 from .schemas import ReflectionResult
 
 logger = logging.getLogger(__name__)
 PERSONA_RULE_TAG_RE = re.compile(r"\[(?:persona|rule|人设)\s*[:：]\s*([^\]]+)\]", re.IGNORECASE)
-
-_REFLECTION_SCHEMA = """
-    CREATE TABLE IF NOT EXISTS reflections (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        last_message_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_reflections_user ON reflections(user_id, id DESC);
-
-    CREATE TABLE IF NOT EXISTS reflection_cursors (
-        user_id TEXT PRIMARY KEY,
-        last_message_id INTEGER NOT NULL
-    );
-"""
-
-
-def _now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
-
 
 def extract_and_strip_persona_tags(reply: str) -> tuple[str, list[str]]:
     """提取回复中所有的 [persona:规则] / [人设:规则] 标记并从正文中剥离。"""
@@ -82,12 +63,13 @@ class ReflectionRecord:
 class GrowthManager:
     """自主学习与成长：动态人格特质、表达习惯与阶段性反思记录。"""
 
-    def __init__(self, conn: sqlite3.Connection, config: GrowthConfig) -> None:
+    def __init__(self, conn: sqlite3.Connection, config: GrowthConfig, *, now_fn: Callable[[], datetime] = datetime.now) -> None:
         self._conn = conn
+        self._now = now_fn
         self.config = config
         with self._conn:
             self._conn.executescript(
-                _REFLECTION_SCHEMA + """
+                REFLECTION_SCHEMA + """
                 CREATE TABLE IF NOT EXISTS growth_traits (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
@@ -211,7 +193,7 @@ class GrowthManager:
         clean = rule.strip()[:120]
         if not clean:
             raise ValueError("人设要求不能为空")
-        now = _now_iso()
+        now = self._now().isoformat(timespec="seconds")
         with self._conn:
             self._conn.execute(
                 "INSERT INTO persona_rules (user_id, rule, created_at, updated_at) VALUES (?, ?, ?, ?) "
@@ -268,7 +250,7 @@ class GrowthManager:
     ) -> dict[str, int]:
         """在调用方的事务中应用反思结果的成长部分，并写入反思记录。"""
         stats = {"traits_added": 0, "traits_updated": 0, "traits_deleted": 0, "expr_added": 0, "expr_deleted": 0}
-        now = _now_iso()
+        now = self._now().isoformat(timespec="seconds")
         conn = self._conn
 
         for tid in result.traits_delete:

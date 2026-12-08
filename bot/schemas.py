@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 REMIND_AT_FORMAT = "%Y-%m-%d %H:%M"
 
@@ -133,9 +133,13 @@ class LifePlan(_LLMOutput):
     """角色一天的日程计划（模型输出）。"""
 
     items: list[LifePlanItem]
-    wake_note: str = Field(default="", max_length=200)
-    shareable: list[str] = Field(default_factory=list)
-    mood_note: str = Field(default="", max_length=200)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _discard_legacy_notes(cls, value):
+        if isinstance(value, dict):
+            return {k: v for k, v in value.items() if k not in {"wake_note", "shareable", "mood_note"}}
+        return value
 
     @field_validator("items", mode="before")
     @classmethod
@@ -143,17 +147,6 @@ class LifePlan(_LLMOutput):
         if isinstance(value, dict):
             return [value]
         return value
-
-    @field_validator("shareable", mode="before")
-    @classmethod
-    def _coerce_shareable(cls, value):
-        return _coerce_str_list(value)
-
-    @field_validator("wake_note", "mood_note", mode="before")
-    @classmethod
-    def _truncate_notes(cls, value):
-        return str(value)[:200] if value is not None else ""
-
 
 class SelfMemory(_LLMOutput):
     content: str = Field(min_length=1, max_length=200)

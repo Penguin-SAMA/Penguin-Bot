@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
+from unittest.mock import patch
 
 from bot.config import (
     CalendarConfig,
@@ -140,10 +141,14 @@ class PlanExecutionTest(LifeTestBase):
         self.assertFalse(self.engine.claim_plan(now))
         self.assertFalse(self.engine.finish_plan("p1", "2026-12-07", LifePlan(items=[]), now))
 
-        tick = self.engine.tick(datetime(2026, 12, 7, 12, 5))
-        statuses = {item.title: item.status for item in tick.snapshot.items}
+        later = datetime(2026, 12, 7, 12, 5)
+        with patch.object(self.engine, "snapshot", wraps=self.engine.snapshot) as build_snapshot:
+            self.engine.tick(later)
+            build_snapshot.assert_not_called()
+        snapshot = self.engine.snapshot(later)
+        statuses = {item.title: item.status for item in snapshot.items}
         self.assertEqual(statuses["上班"], "done")
-        self.assertEqual(tick.snapshot.completed_today, 1)
+        self.assertEqual(snapshot.completed_today, 1)
 
     def test_discretionary_can_postpone_then_skip(self) -> None:
         now = datetime(2026, 12, 7, 13, 0)
@@ -178,6 +183,20 @@ class PlanExecutionTest(LifeTestBase):
         items = self.engine.summary_items(claimed.day)
         self.assertTrue(items)
         self.assertTrue(all(item.kind == "routine" for item in items))
+
+    def test_old_plan_notes_are_ignored_and_promises_are_filtered(self) -> None:
+        now = datetime(2026, 12, 7, 9)
+        plan = LifePlan.model_validate({
+            "items": [
+                {"title": "模型编的约定", "kind": "promise", "start": "12:00", "end": "13:00"},
+                {"title": "午饭", "start": "12:00", "end": "13:00"},
+            ],
+            "wake_note": "起晚了", "shareable": "午饭", "mood_note": "有点累",
+        })
+        self.assertEqual(set(plan.model_dump()), {"items"})
+        self.assertEqual(set(LifePlan.model_json_schema()["properties"]), {"items"})
+        self._plan("2026-12-07", now, plan.items)
+        self.assertEqual([item.title for item in self.engine.summary_items("2026-12-07")], ["午饭"])
 
     def test_impulse_is_recorded_and_deduplicated(self) -> None:
         now = datetime(2026, 12, 7, 13, 35)
@@ -474,7 +493,7 @@ class PersonaValidationTest(unittest.TestCase):
 
     def test_life_schema_tolerates_string_arrays(self) -> None:
         plan = LifePlan.model_validate({"items": [], "shareable": "收拾了房间"})
-        self.assertEqual(plan.shareable, ["收拾了房间"])
+        self.assertEqual(plan.items, [])
         summary = LifeSummary.model_validate({
             "diary": ["今天上班", "晚上有点困"], "highlights": "上班",
             "tomorrow_intent": "早点睡", "self_memories": [],

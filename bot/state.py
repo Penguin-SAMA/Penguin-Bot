@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import logging
 import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 
 from .config import EmotionConfig
-
-logger = logging.getLogger(__name__)
 
 # 紧凑状态标记：<s 5,-1,2|开心|聊得挺投机>，内心独白段可省略，兼容全角分隔符
 COMPACT_STATE_RE = re.compile(
@@ -21,6 +18,26 @@ STATE_MARKUP_RE = re.compile(r"<s[\s\d+\-][^>\n]*>")
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, val))
+
+
+@dataclass(frozen=True)
+class EmotionUpdate:
+    mood: float
+    energy: float
+    closeness: float
+    label: str
+    thought: str
+
+
+def extract_state_tag(reply: str) -> tuple[str, EmotionUpdate | None]:
+    match = COMPACT_STATE_RE.search(reply)
+    clean = STATE_MARKUP_RE.sub("", COMPACT_STATE_RE.sub("", reply)).strip()
+    if not match:
+        return clean, None
+    return clean, EmotionUpdate(
+        _clamp(float(match[1]), -20, 20), _clamp(float(match[2]), -15, 15),
+        _clamp(float(match[3]), -15, 15), match[4].strip()[:20], (match[5] or "").strip()[:120],
+    )
 
 
 @dataclass
@@ -104,17 +121,20 @@ class EmotionStateManager:
                 ),
             )
 
-    def get_state(self, user_id: str, now: datetime, restedness: float | None = None) -> EmotionState:
+    def get_state(
+        self, user_id: str, now: datetime, restedness: float | None = None, *, asleep: bool | None = None,
+    ) -> EmotionState:
+        """Return the state at `now`; viewing a status or preparing a prompt does not create one."""
         row = self._conn.execute(
             "SELECT user_id, mood, energy, closeness, emotion_label, thought, updated_at FROM bot_state WHERE user_id = ?",
             (user_id,),
         ).fetchone()
         rest = 1.0 if restedness is None else max(0.0, min(1.0, restedness))
         rest_factor = 0.55 + 0.45 * rest
+        sleepy = self._is_sleep_hour(now.hour) if asleep is None else asleep
 
         if row is None:
-            sleepy = self._is_sleep_hour(now.hour)
-            state = EmotionState(
+            return EmotionState(
                 user_id=user_id,
                 mood=65.0,
                 energy=(32.0 if sleepy else 75.0) * rest_factor,
@@ -123,8 +143,6 @@ class EmotionStateManager:
                 thought="刚上线，心情还不错。",
                 updated_at=now,
             )
-            self._save_state(state)
-            return state
 
         state = EmotionState(
             user_id=str(row["user_id"]),
@@ -140,7 +158,7 @@ class EmotionStateManager:
         hours = max(0.0, (now - state.updated_at).total_seconds() / 3600.0)
         if hours >= 0.5:
             state.mood += (62.0 - state.mood) * min(0.5, hours * 0.04)
-            target_energy = (28.0 if self._is_sleep_hour(now.hour) else 80.0) * rest_factor
+            target_energy = (28.0 if sleepy else 80.0) * rest_factor
             state.energy += (target_energy - state.energy) * min(0.6, hours * 0.12)
             if hours > 6:
                 state.closeness += (55.0 - state.closeness) * min(0.4, (hours - 6) * 0.02)
@@ -149,37 +167,47 @@ class EmotionStateManager:
             state.closeness = _clamp(state.closeness)
         return state
 
-    def parse_and_apply_reply(self, user_id: str, reply: str, now: datetime) -> str:
-        """提取并剥离回复中的状态标记，同时更新状态机；返回用户可见的回复文本。"""
-        state = self.get_state(user_id, now=now)
-        match = COMPACT_STATE_RE.search(reply)
-        clean_reply = STATE_MARKUP_RE.sub("", COMPACT_STATE_RE.sub("", reply)).strip()
-
-        if match:
-            state.mood = _clamp(state.mood + max(-20.0, min(20.0, float(match.group(1)))))
-            state.energy = _clamp(state.energy + max(-15.0, min(15.0, float(match.group(2)))))
-            state.closeness = _clamp(state.closeness + max(-15.0, min(15.0, float(match.group(3)))))
-            label = match.group(4).strip()[:20]
-            thought = (match.group(5) or "").strip()[:120]
-            if label:
-                state.emotion_label = label
-            if thought:
-                state.thought = thought
+    def preview_reply_state(
+        self, user_id: str, update: EmotionUpdate | None, now: datetime, *,
+        restedness: float | None = None, asleep: bool | None = None,
+    ) -> EmotionState:
+        """只计算本轮状态（供选音色或确认后保存），不初始化或更新数据库。"""
+        state = self.get_state(user_id, now, restedness, asleep=asleep)
+        if update:
+            state.mood = _clamp(state.mood + update.mood)
+            state.energy = _clamp(state.energy + update.energy)
+            state.closeness = _clamp(state.closeness + update.closeness)
+            state.emotion_label = update.label or state.emotion_label
+            state.thought = update.thought or state.thought
         else:
             # 模型没有附带标记时做一次温和的互动更新
-            if STATE_MARKUP_RE.search(reply):
-                logger.warning("回复中的状态标记格式错误，已剥离但未应用：%s", reply[-80:])
             state.energy = _clamp(state.energy - 0.5)
             state.closeness = _clamp(state.closeness + 1.0)
-            if self._is_sleep_hour(now.hour) and state.energy < 20:
+            if (self._is_sleep_hour(now.hour) if asleep is None else asleep) and state.energy < 20:
                 state.emotion_label = "有点累了"
 
         state.updated_at = now
+        return state
+
+    def apply_reply_update(
+        self, user_id: str, update: EmotionUpdate | None, now: datetime, *,
+        restedness: float | None = None, asleep: bool | None = None,
+    ) -> EmotionState:
+        state = self.preview_reply_state(user_id, update, now, restedness=restedness, asleep=asleep)
         self._save_state(state)
+        return state
+
+    def parse_and_apply_reply(
+        self, user_id: str, reply: str, now: datetime, *, restedness: float | None = None, asleep: bool | None = None,
+    ) -> str:
+        clean_reply, update = extract_state_tag(reply)
+        self.apply_reply_update(user_id, update, now, restedness=restedness, asleep=asleep)
         return clean_reply
 
-    def format_status(self, user_id: str, bot_name: str, now: datetime, restedness: float | None = None) -> str:
-        s = self.get_state(user_id, now=now, restedness=restedness)
+    def format_status(
+        self, user_id: str, bot_name: str, now: datetime, restedness: float | None = None, *, asleep: bool | None = None,
+    ) -> str:
+        s = self.get_state(user_id, now=now, restedness=restedness, asleep=asleep)
         return (
             f"【{bot_name}的当前状态】\n"
             f"情绪：{s.emotion_label}\n"

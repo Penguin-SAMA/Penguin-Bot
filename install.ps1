@@ -56,78 +56,94 @@ function Download-RepoZip([string]$AuthToken, [string]$DestDir) {
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
     $tmpExtract = Join-Path $parent (".penguin-bot-" + [guid]::NewGuid().ToString("N"))
     try {
-        if ($AuthToken) {
-            $headers = @{
-                "Authorization" = "Bearer $AuthToken"
-                "Accept"        = "application/vnd.github+json"
-                "User-Agent"    = "Penguin-Bot-Installer"
-            }
-            $zipUrl = "https://api.github.com/repos/$Repo/zipball/$Branch"
-            Invoke-WebRequest -Uri $zipUrl -Headers $headers -OutFile $tmpZip
-        } else {
-            $zipUrl = "https://github.com/$Repo/archive/refs/heads/$Branch.zip"
-            Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip
-        }
+        $headers = @{"Accept" = "application/vnd.github+json"; "User-Agent" = "Penguin-Bot-Installer"}
+        if ($AuthToken) { $headers["Authorization"] = "Bearer $AuthToken" }
+        $ref = [Uri]::EscapeDataString($Branch)
+        $commit = (Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/commits/$ref" -Headers $headers).sha
+        if ($commit -notmatch '^[a-f0-9]{40}$') { throw "无法确定要安装的提交。" }
+        Invoke-WebRequest -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/zipball/$commit" -Headers $headers -OutFile $tmpZip
         Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
-        $inner = Get-ChildItem -Path $tmpExtract -Directory | Select-Object -First 1
-        if (-not $inner -or -not (Test-Path -LiteralPath (Join-Path $inner.FullName "deploy.py") -PathType Leaf)) {
-            throw "压缩包不完整，未找到 deploy.py。"
+        $entries = @(Get-ChildItem -LiteralPath $tmpExtract -Force)
+        $prefix = [regex]::Escape($Repo.Replace("/", "-"))
+        if ($entries.Count -ne 1 -or $entries[0].Name -notmatch "^$prefix-([a-f0-9]{7,40})$" -or
+            -not $commit.StartsWith($Matches[1], [StringComparison]::OrdinalIgnoreCase) -or
+            -not (Test-Path -LiteralPath (Join-Path $entries[0].FullName "deploy.py") -PathType Leaf)) {
+            throw "压缩包不完整，或快照目录与已检查的提交不一致。"
         }
-        if (Test-Path -LiteralPath $target) {
-            if (-not (Test-Path -LiteralPath $target -PathType Container) -or @(Get-ChildItem -LiteralPath $target -Force).Count) {
-                throw "安装目录已存在且不为空，请另选 PENGUIN_BOT_DIR。"
-            }
-            Remove-Item -LiteralPath $target
-        }
-        [System.IO.Directory]::Move($inner.FullName, $target)
+        [System.IO.Directory]::Move($entries[0].FullName, $target)
+        return $commit
     } finally {
         if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue }
         if (Test-Path $tmpExtract) { Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
-if (Test-Path (Join-Path $InstallDir "deploy.py")) {
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$existing = (Test-Path -LiteralPath (Join-Path $InstallDir "deploy.py") -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $InstallDir "data/update_backup/pending.json") -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $InstallDir ".update_state.json") -PathType Leaf)
+if ($existing) {
     Write-Host "检测到项目目录已存在：$InstallDir" -ForegroundColor Green
-    if ((Test-Path (Join-Path $InstallDir ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
-        Write-Host "正在拉取最新更新……"
-        git -C $InstallDir pull --ff-only
-        Assert-NativeSuccess $LASTEXITCODE "git pull"
-    }
-} else {
-    Write-Host "正在下载项目到：$InstallDir" -ForegroundColor Cyan
+} elseif ((Test-Path -LiteralPath $InstallDir) -and @((Get-ChildItem -LiteralPath $InstallDir -Force)).Count) {
+    throw "安装目录已存在且不为空，请另选 PENGUIN_BOT_DIR。"
+}
+# The old deploy.py/updater may not understand transactions (or even import
+# after an interrupted legacy update). Never execute them for bootstrapping.
+$parent = Split-Path -Parent $InstallDir
+$temp = Join-Path $parent (".penguin-install-" + [guid]::NewGuid().ToString("N"))
+$snapshot = Join-Path $temp "release"
+New-Item -ItemType Directory -Force -Path $temp | Out-Null
+$exe = $PyCmd.Exe
+$rest = $PyCmd.Arguments
+try {
+    Write-Host "正在准备独立发行快照……" -ForegroundColor Cyan
+    $commit = $null
     if ($Token) {
-        Download-RepoZip -AuthToken $Token -DestDir $InstallDir
+        $commit = Download-RepoZip -AuthToken $Token -DestDir $snapshot
     } elseif (Get-Command gh -ErrorAction SilentlyContinue) {
-        gh repo clone $Repo $InstallDir -- --branch $Branch
+        gh repo clone $Repo $snapshot -- --branch $Branch
         Assert-NativeSuccess $LASTEXITCODE "gh repo clone"
     } elseif (Get-Command git -ErrorAction SilentlyContinue) {
-        git clone --branch $Branch "https://github.com/$Repo.git" $InstallDir
+        git clone --branch $Branch "https://github.com/$Repo.git" $snapshot
         Assert-NativeSuccess $LASTEXITCODE "git clone"
     } else {
         try {
-            Download-RepoZip -AuthToken "" -DestDir $InstallDir
+            $commit = Download-RepoZip -AuthToken "" -DestDir $snapshot
         } catch {
             $response = $_.Exception.Response
             if (-not $response -or ([int]$response.StatusCode -notin @(401, 403, 404))) { throw }
             Write-Host "当前仓库为私有仓库且未检测到 Git/gh，请输入只读 GitHub Token 以继续下载：" -ForegroundColor Yellow
             $inputToken = Read-Host "GitHub Personal Access Token"
             if (-not $inputToken) { throw "未提供 Token，无法下载私有仓库。" }
-            Download-RepoZip -AuthToken $inputToken.Trim() -DestDir $InstallDir
+            $commit = Download-RepoZip -AuthToken $inputToken.Trim() -DestDir $snapshot
         }
     }
+    if ($existing) {
+        if (-not $commit) {
+            $commit = git -C $snapshot rev-parse --verify HEAD
+            Assert-NativeSuccess $LASTEXITCODE "resolve snapshot"
+        }
+        # -I avoids importing bot from the current directory or PYTHONPATH.
+        $bootstrap = "import sys; sys.path.insert(0,sys.argv[1]); from bot.updater import bootstrap_install; sys.exit(bootstrap_install(sys.argv[2],sys.argv[1],sys.argv[3]))"
+        & $exe @rest -I -B -c $bootstrap $snapshot $InstallDir $commit
+        Assert-NativeSuccess $LASTEXITCODE "release bootstrap"
+    } else {
+        if (Test-Path -LiteralPath $InstallDir) { [System.IO.Directory]::Delete($InstallDir) }
+        [System.IO.Directory]::Move($snapshot, $InstallDir)
+    }
+} finally {
+    Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Push-Location $InstallDir
 try {
-    $exe = $PyCmd.Exe
-    $rest = $PyCmd.Arguments
     & $exe @rest deploy.py setup
     Assert-NativeSuccess $LASTEXITCODE "deploy.py setup"
 
     Write-Host ""
     $runNow = Read-Host "是否现在立即启动协议端与机器人？(Y/n)"
     if (-not $runNow -or $runNow -match "^[yY]|^是") {
-        & $exe @rest deploy.py run
+        & $exe @rest deploy.py run --no-update
         Assert-NativeSuccess $LASTEXITCODE "deploy.py run"
     }
 } finally {

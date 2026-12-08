@@ -35,12 +35,27 @@ from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
 
-from bot.run_status import STATUS_ENV, STATUS_LAUNCH_ID_ENV, STATUS_RELATIVE_PATH, connect_host, read_status
-from bot.updater import SKIP_ENV, check_and_update, install_requirements
+from bot.updater import SKIP_ENV, check_and_update, install_requirements, recover_pending_update
 
 ROOT = Path(__file__).resolve().parent
 VENV_DIR = ROOT / ".venv"
 VENV_PYTHON = VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+if __name__ == "__main__":
+    # Recovery precedes application imports, even for --no-update and the menu.
+    recovery = recover_pending_update(ROOT)
+    if recovery:
+        if recovery.status == "blocked":
+            raise SystemExit(recovery.detail)
+        print(recovery.detail, flush=True)
+        if recovery.requirements_changed and VENV_PYTHON.is_file():
+            ok, detail = install_requirements(ROOT, str(VENV_PYTHON))
+            if not ok:
+                print(f"依赖安装失败，请在项目虚拟环境中运行 pip install -r requirements.txt：{detail}", flush=True)
+        os.environ[SKIP_ENV] = "1"
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+from bot.run_status import STATUS_ENV, STATUS_LAUNCH_ID_ENV, STATUS_RELATIVE_PATH, connect_host, read_status
+
 CONFIG_PATH = ROOT / "config.yaml"
 LLBOT_DIR = ROOT / "llbot"
 LLBOT_EXE = LLBOT_DIR / ("LuckyLillia.exe" if os.name == "nt" else "LuckyLillia")
@@ -863,6 +878,14 @@ def manage_persona(extra_args: list[str] | None = None) -> None:
     """独立的人设包管理入口：支持列表、校验与导入切换。"""
     if extra_args:
         sub = extra_args[0].lower()
+        if sub == "check":
+            from bot.persona_pack import check_local_persona
+
+            ok, detail = check_local_persona(ROOT / "persona.yaml")
+            if not ok:
+                raise DeployError(f"本地人设校验失败：{detail}")
+            print(detail)
+            return
         if sub == "list":
             packs = _run_persona_pack_cli("list")
             for p in packs:
@@ -875,7 +898,7 @@ def manage_persona(extra_args: list[str] | None = None) -> None:
                 f"知识库={info['knowledge_count']} 篇, 表情包={info['sticker_count']} 张, 音频={info['voice_count']} 个)"
             )
             return
-        if sub in ("import", "apply") and len(extra_args) >= 2:
+        if sub in ("import", "apply", "switch") and len(extra_args) >= 2:
             source = extra_args[1]
             call_arg = extra_args[2] if len(extra_args) >= 3 else ""
             cmd_args = ["apply", source] + (["--owner-call", call_arg] if call_arg else [])
@@ -885,7 +908,7 @@ def manage_persona(extra_args: list[str] | None = None) -> None:
                 f"知识库 {applied['knowledge_count']} 篇，表情包 {applied['sticker_count']} 张。"
             )
             return
-        raise DeployError("用法：python deploy.py persona [list | validate <路径或ID> | import <路径或ID> [称呼]]")
+        raise DeployError("用法：python deploy.py persona [list | check | validate <路径或ID> | apply <路径、ID或@local> [称呼]]")
 
     section("管理机器人人设包")
     action = ask_choice(
@@ -894,11 +917,15 @@ def manage_persona(extra_args: list[str] | None = None) -> None:
             ("import", "选择或导入人设包（支持 personas/ 内置包、外部目录或 .zip 压缩包）"),
             ("validate", "校验自定义人设包格式是否合法"),
             ("list", "查看 personas/ 下已发现的人设包列表"),
+            ("local", "切回本地 persona.yaml（停用包知识、表情和音色）"),
+            ("check", "仅校验本地 persona.yaml"),
         ],
         default_index=0,
     )
-    if action == "list":
-        manage_persona(["list"])
+    if action in ("list", "check"):
+        manage_persona([action])
+    elif action == "local":
+        manage_persona(["apply", "@local"])
     elif action == "validate":
         target = ask("请输入要校验的人设包 ID、目录路径或 .zip 文件路径")
         manage_persona(["validate", target])
@@ -1323,14 +1350,16 @@ def _stop_process(process: subprocess.Popen) -> None:
         process.wait(timeout=5)
 
 
-def maybe_update() -> None:
-    """启动前检查 GitHub 更新；任何失败都只提示，不影响后续启动。"""
+def maybe_update() -> str:
+    """普通离线/更新失败可以启动旧版本，未完成恢复则不允许启动。"""
     section("检查更新")
+    if read_status(RUN_STATUS_PATH) is not None:
+        notice("  机器人正在运行，跳过更新；请先停止机器人。")
+        return "skipped"
     result = check_and_update(ROOT)
-    if result.status == "up-to-date":
-        notice(f"  {result.detail}")
-        return
-    if result.status == "updated":
+    if result.status == "blocked":
+        raise DeployError(result.detail)
+    if result.status in {"up-to-date", "updated", "recovered"}:
         notice(f"  {result.detail}")
         if result.requirements_changed:
             ok, detail = install_requirements(ROOT, str(VENV_PYTHON))
@@ -1338,15 +1367,18 @@ def maybe_update() -> None:
                 notice("  依赖清单有变化，已重新安装依赖。")
             else:
                 notice(f"  依赖安装失败，请手动运行 pip install -r requirements.txt：{detail}")
-        return
-    notice(f"  跳过自动更新：{result.detail}")
+    else:
+        notice(f"  跳过自动更新：{result.detail}")
+    return result.status
 
 
 def run_both(*, no_llbot: bool = False) -> None:
     running: dict[str, subprocess.Popen] = {}
     # 机器人已在运行时不改代码；父进程检查过后会通过环境变量阻止子进程重复检查。
     if os.environ.get(SKIP_ENV) != "1" and read_status(RUN_STATUS_PATH) is None:
-        maybe_update()
+        if maybe_update() in {"updated", "recovered"}:
+            flags = ["--no-llbot"] if no_llbot else []
+            os.execv(sys.executable, [sys.executable, str(ROOT / "deploy.py"), "run", "--no-update", *flags])
     ensure_desktop_shortcut()
     try:
         if not no_llbot and (llbot := start_llbot()) is not None:
@@ -1435,13 +1467,24 @@ def doctor(*, probe_model: bool = False, no_llbot: bool = False) -> int:
     checks.append(("依赖清单", REQUIREMENTS.is_file(), str(REQUIREMENTS)))
     checks.append(("配置文件", CONFIG_PATH.is_file(), str(CONFIG_PATH)))
     persona_path = ROOT / "persona.yaml"
-    checks.append(("人设文件", persona_path.is_file(), str(persona_path)))
     if not no_llbot:
         checks.append(("协议端", LLBOT_EXE.is_file() or _llbot_webui_responds(), str(LLBOT_EXE)))
 
     deps_ok = False
     c = None
     warnings = []
+    persona_data_dir = ROOT / "data"
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        try:
+            tracked = subprocess.run(
+                ["git", "-C", str(ROOT), "ls-files", "--error-unmatch", "--", "persona.yaml"],
+                capture_output=True, timeout=5,
+            )
+            if tracked.returncode == 0:
+                warnings.append("旧检出仍跟踪根 persona.yaml，无需取消跟踪。仅在原稿为唯一未暂存修改、"
+                                "且远端不碰该路径时允许快进。发行版请只更新 persona.example.yaml。")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     if VENV_PYTHON.is_file():
         try:
             result = subprocess.run(
@@ -1454,15 +1497,10 @@ def doctor(*, probe_model: bool = False, no_llbot: bool = False) -> int:
         except (OSError, subprocess.TimeoutExpired) as exc:
             checks.append(("依赖可导入", False, type(exc).__name__))
 
-    if VENV_PYTHON.is_file() and persona_path.is_file():
-        try:
-            from bot.config import load_persona
-            load_persona(persona_path)
-        except (ImportError, OSError, ValueError):
-            checks.append(("人设校验", False, "无法读取或校验 persona.yaml"))
     if VENV_PYTHON.is_file() and CONFIG_PATH.is_file():
         try:
             c = _load_runtime_config()
+            persona_data_dir = (CONFIG_PATH.parent / c.memory.db_path).resolve().parent
             problems = []
             if not any(x > 0 and x != 123456789 for x in c.onebot.owner_qq):
                 problems.append("onebot.owner_qq 未填写真实 QQ 号")
@@ -1479,6 +1517,26 @@ def doctor(*, probe_model: bool = False, no_llbot: bool = False) -> int:
                 c = None
         except (DeployError, ImportError, OSError) as exc:
             checks.append(("配置校验", False, str(exc)))
+
+    if deps_ok:
+        try:
+            from bot.persona_pack import LOCAL_ID, check_local_persona, read_active_pack, selected_persona_path
+
+            active = read_active_pack(persona_data_dir)
+            using_pack = active is not None and active["id"] != LOCAL_ID
+            selected = selected_persona_path(persona_path, persona_data_dir, active)
+            label = f"包 {active['id']}" if using_pack else "本地"
+            if not using_pack and not selected.exists() and selected.with_name("persona.example.yaml").is_file():
+                selected = selected.with_name("persona.example.yaml")
+                label += "，首次启动将从模板创建 persona.yaml"
+            ok, detail = check_local_persona(selected)
+            checks.append(("活动人设", ok, f"{label}（{selected}）：{detail}"))
+            if using_pack and selected != persona_path:
+                valid_local, local_detail = check_local_persona(persona_path)
+                if not valid_local:
+                    warnings.append(f"切回本地前请修复 {persona_path.name}：{local_detail}")
+        except (ImportError, OSError, ValueError) as exc:
+            checks.append(("活动人设", False, str(exc)))
 
     if c is not None:
         if c.embedding.enabled and c.embedding.provider == "local":
@@ -1702,8 +1760,7 @@ def _dispatch(command: str, *, extra=(), no_llbot=False, force=False, force_mode
     if command == "_finish_setup":
         return _finish_setup(no_llbot=no_llbot, force=force)
     if command == "update":
-        maybe_update()
-        return 0
+        return int(maybe_update() in {"error", "unavailable"})
     if command == "run":
         run_both(no_llbot=no_llbot)
     elif command == "doctor":

@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from bot import persona_pack
+from bot import persona_pack, updater
 from bot.config import load_persona
 from tests.support import make_png, write_config
 
@@ -46,7 +46,7 @@ class PersonaActivationTest(unittest.TestCase):
         return pack
 
     def assert_view(self, name: str) -> None:
-        self.assertEqual(load_persona(self.root / "persona.yaml").name, name)
+        self.assertEqual(load_persona(self.data / "active_persona" / "persona.yaml").name, name)
         # Match the recursive knowledge scanner, including its treatment of hidden paths.
         self.assertEqual(
             {p.relative_to(self.kb).as_posix() for p in self.kb.rglob("*.md")},
@@ -61,6 +61,9 @@ class PersonaActivationTest(unittest.TestCase):
         self.assertEqual((voice_dir / f"{name}.wav").read_bytes(), name.encode())
 
     def test_candidate_metadata_commits_only_after_indexing(self) -> None:
+        local = self.root / "persona.yaml"
+        original = b"# user notes\r\nname: local\r\n"
+        local.write_bytes(original)
         persona_pack.apply_pack(self.old, self.root)
         active = (self.data / persona_pack.ACTIVE_PACK_FILE).read_bytes()
         with persona_pack.activate_pack(self.new, self.root, owner_call="Boss") as result:
@@ -70,6 +73,8 @@ class PersonaActivationTest(unittest.TestCase):
             self.assert_view("new")
             self.assertEqual((self.data / persona_pack.ACTIVE_PACK_FILE).read_bytes(), active)
         self.assert_view("new")
+        self.assertEqual(local.read_bytes(), original)
+        self.assertEqual(persona_pack.read_active_pack(self.data)["source"], "pack")
         self.assertEqual(persona_pack.read_active_pack(self.data)["persona_name"], "new")
         self.assertFalse(persona_pack.recover_pack_activation(self.data))
 
@@ -190,12 +195,57 @@ with persona_pack.activate_pack(root / "personas" / "new", root):
                 raise RuntimeError("index failed")
         for path in (
             self.root / "persona.yaml",
+            self.data / "active_persona" / "persona.yaml",
             self.kb / "_persona",
             self.stickers / "_persona",
             self.data / "persona_voices" / "same",
         ):
             self.assertFalse(path.exists(), path)
         self.assertIsNone(persona_pack.read_active_pack(self.data))
+
+    def test_local_switch_and_failed_local_switch(self) -> None:
+        local = self.root / "persona.yaml"
+        local.write_bytes(b"# mine\r\nname: local\r\n")
+        persona_pack.apply_pack(self.old, self.root)
+        managed = self.data / "active_persona" / "persona.yaml"
+        installed = managed.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "index failed"):
+            with persona_pack.activate_pack("@local", self.root):
+                raise RuntimeError("index failed")
+        self.assert_view("old")
+        persona_pack.apply_pack("本地", self.root)
+        self.assertFalse((self.kb / "_persona").exists())
+        self.assertFalse((self.stickers / "_persona").exists())
+        self.assertTrue((self.kb / "private.md").exists())
+        self.assertEqual(persona_pack.read_active_pack(self.data)["id"], "@local")
+        self.assertEqual(persona_pack.read_active_pack(self.data)["source"], "local")
+        self.assertEqual(managed.read_bytes(), installed)
+        self.assertEqual(local.read_bytes(), b"# mine\r\nname: local\r\n")
+
+    def test_migration_uses_only_installed_state_and_is_idempotent(self) -> None:
+        local = self.root / "my-persona.yaml"
+        original = b"# edited after ZIP import\r\nname: mine\r\nowner_call: custom\r\n"
+        local.write_bytes(original)
+        state = self.root / "custom-state"
+        state.mkdir()
+        wav = state / "custom.wav"
+        wav.write_bytes(b"voice")
+        meta = {"id": "removed-zip", "title": "Gone", "persona_name": "outdated",
+                "owner_call": "outdated", "default_voice_path": str(wav), "default_prompt_text": "hi",
+                "emotion_refs": {"joy": {"ref_audio_path": str(wav), "prompt_text": "happy"}}}
+        (state / "active_persona_pack.json").write_text(json.dumps(meta), encoding="utf-8")
+        persona, active = persona_pack.load_selected_persona(local, state)
+        self.assertEqual((persona.name, persona.owner_call), ("mine", "custom"))
+        self.assertEqual(active["emotion_refs"], meta["emotion_refs"])
+        self.assertEqual(active["default_voice_path"], str(wav))
+        managed = state / "active_persona" / "persona.yaml"
+        self.assertEqual(managed.read_bytes(), original)
+        self.assertEqual(local.read_bytes(), original)
+        local.write_text("name: changed\n", encoding="utf-8")
+        again, pointer = persona_pack.load_selected_persona(local, state)
+        self.assertEqual(again, persona)
+        self.assertEqual(pointer, active)
+        self.assertEqual([p.read_bytes() for p in (state / "backups").iterdir()], [original])
 
     def test_candidate_without_optional_assets_removes_only_managed_resources(self) -> None:
         persona_pack.apply_pack(self.old, self.root)
@@ -206,6 +256,115 @@ with persona_pack.activate_pack(root / "personas" / "new", root):
         self.assertTrue((self.kb / "private.md").exists())
         self.assertTrue((self.stickers / "private.png").exists())
         self.assertTrue((self.data / "persona_voices" / "same" / "old.wav").exists())
+
+    def test_old_rollback_never_replaces_root_and_preserves_old_installed_pack(self) -> None:
+        local = self.root / "persona.yaml"
+        original = b"# user saved after interruption\r\nname: personal\r\n"
+        local.write_bytes(original)
+        journal = self.data / ".persona_pack_activation"
+        journal.mkdir(parents=True)
+        pointer = self.data / "active_persona_pack.json"
+        (journal / "backup-0").write_bytes(b"# previous installed pack\r\nname: previous\r\n")
+        (journal / "backup-4").write_text('{"id":"previous-zip"}', encoding="utf-8")
+        targets = [(local, "file"), (self.kb / "_persona", "absent"),
+                   (self.stickers / "_persona", "absent"), (self.data / "persona_voices/x", "absent"),
+                   (pointer, "file")]
+        (self.data / "persona_voices").mkdir()
+        (journal / "journal.json").write_text(json.dumps({
+            "activation_id": "f"*32, "targets": [(str(p), k) for p, k in targets],
+        }), encoding="utf-8")
+        persona, active = persona_pack.load_selected_persona(local, self.data)
+        self.assertEqual(local.read_bytes(), original)
+        self.assertEqual((persona.name, active["id"]), ("previous", "previous-zip"))
+        self.assertFalse(journal.exists())
+        self.assertIn(b"# previous installed pack\r\nname: previous\r\n",
+                      [p.read_bytes() for p in (self.data / "backups").iterdir()])
+
+    def test_legacy_digest_backup_is_verified_before_it_is_used(self) -> None:
+        import hashlib
+
+        local = self.root / "persona.yaml"
+        local.write_bytes(b"name: original\n")
+        backup_dir = self.data / "backups"
+        backup_dir.mkdir(parents=True)
+        digest = hashlib.sha256(local.read_bytes()).hexdigest()
+        (backup_dir / f"persona.yaml.{digest}").write_bytes(b"name: wrong\n")
+        (self.data / "active_persona_pack.json").write_text('{"id":"removed-pack"}', encoding="utf-8")
+        with self.assertRaises((OSError, ValueError)):
+            persona_pack.load_selected_persona(local, self.data)
+        self.assertFalse((self.data / persona_pack.ACTIVE_PACK_FILE).exists())
+        self.assertEqual(local.read_bytes(), b"name: original\n")
+
+    def test_committed_legacy_journal_keeps_both_manuscripts_across_retry(self) -> None:
+        local = self.root / "persona.yaml"
+        local.write_bytes(b"# current\nname: current\n")
+        journal = self.data / ".persona_pack_activation"
+        journal.mkdir(parents=True)
+        old = b"# before the old switch\r\nname: before\r\n"
+        (journal / "backup-0").write_bytes(old)
+        pointer = self.data / "active_persona_pack.json"
+        activation = "d"*32
+        pointer.write_text(json.dumps({"id": "removed-pack", "activation_id": activation}), encoding="utf-8")
+        targets = [(local, "file"), (self.kb / "_persona", "absent"),
+                   (self.stickers / "_persona", "absent"), (self.data / "persona_voices/x", "absent"),
+                   (pointer, "absent")]
+        (journal / "journal.json").write_text(json.dumps({
+            "activation_id": activation, "targets": [(str(p), k) for p, k in targets],
+        }), encoding="utf-8")
+        with patch.object(persona_pack, "_retire_journal", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            persona_pack.load_selected_persona(local, self.data)
+        self.assertTrue(journal.exists())
+        persona, active = persona_pack.load_selected_persona(local, self.data)
+        self.assertEqual((persona.name, active["id"]), ("current", "removed-pack"))
+        self.assertEqual(local.read_bytes(), b"# current\nname: current\n")
+        self.assertEqual({p.read_bytes() for p in (self.data / "backups").iterdir()}, {old, local.read_bytes()})
+
+    def test_explicit_local_switch_seeds_missing_manuscript_once(self) -> None:
+        example = self.root / "persona.example.yaml"
+        original = b"# sample\r\nname: sample\r\n"
+        example.write_bytes(original)
+        persona_pack.apply_pack("@local", self.root)
+        local = self.root / "persona.yaml"
+        self.assertEqual(local.read_bytes(), original)
+        local.write_bytes(b"# edited\nname: edited\n")
+        persona_pack.apply_pack("@local", self.root)
+        self.assertEqual(local.read_bytes(), b"# edited\nname: edited\n")
+
+    def test_interrupted_zip_bootstrap_retries_before_migrating_legacy_persona(self) -> None:
+        # A previous installer cannot run this old deploy.py; the bootstrap must
+        # settle its code transaction using the new snapshot, without launching it.
+        original = b"# installed ZIP, edited after import\r\nname: original\r\n"
+        local = self.root / "persona.yaml"
+        local.write_bytes(original)
+        (self.root / "deploy.py").write_text("raise SystemExit('old deploy')\n", encoding="utf-8")
+        self.data.mkdir()
+        (self.data / "active_persona_pack.json").write_text('{"id":"gone-zip"}', encoding="utf-8")
+        with TemporaryDirectory() as temp:
+            snapshot = Path(temp)
+            (snapshot / "bot").mkdir()
+            for path in ("bot/updater.py", "main.py", "deploy.py", "requirements.txt", "persona.example.yaml", "persona.yaml"):
+                (snapshot / path).write_text("# release\n", encoding="utf-8")
+            replace = os.replace
+            installed = []
+
+            def stop_before_marker(src, dst):
+                dst = Path(dst)
+                if dst == self.root / updater.MARKER_NAME:
+                    raise KeyboardInterrupt
+                if ".stage" in Path(src).parts and not dst.is_relative_to(self.data):
+                    installed.append(dst.relative_to(self.root).as_posix())
+                replace(src, dst)
+
+            with patch.object(os, "replace", stop_before_marker), self.assertRaises(KeyboardInterrupt):
+                updater.bootstrap_install(self.root, snapshot, "a"*40)
+            self.assertEqual(installed[:3], ["bot/updater.py", "main.py", "deploy.py"])
+            self.assertTrue((self.root / updater._PENDING).exists())
+            self.assertEqual(updater.bootstrap_install(self.root, snapshot, "a"*40), 0)
+        persona, active = persona_pack.load_selected_persona(local, self.data)
+        self.assertEqual((persona.name, active["id"]), ("original", "gone-zip"))
+        self.assertEqual((self.data / "active_persona/persona.yaml").read_bytes(), original)
+        self.assertEqual(local.read_bytes(), original)
+        self.assertFalse((self.root / updater._PENDING).exists())
 
     def test_cli_uses_root_config_paths(self) -> None:
         write_config(

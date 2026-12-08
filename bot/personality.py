@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from .config import DispositionConfig, PersonaConfig, PersonalityConfig
+from .config import PersonaConfig, PersonalityConfig
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,13 @@ def _iso(value: datetime) -> str:
 
 def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
     return max(low, min(high, value))
+
+
+def greeting_multiplier(scores: dict[str, float]) -> float:
+    """问候概率的人格修正；没有人格分数时保持原概率。"""
+    social = scores.get("sociability", 50) - 50
+    cling = scores.get("clinginess", 50) - 50
+    return _clamp(1.0 + (social * 0.6 + cling * 0.4) / 100, 0.3, 2.0)
 
 
 @dataclass(frozen=True)
@@ -221,16 +228,6 @@ class PersonalityStore:
                 "DELETE FROM personality_relationships WHERE persona_id = ? AND user_id = ?",
                 (persona_id, user_id),
             )
-
-    def purge_relationships(self, persona_id: str) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM personality_relationships WHERE persona_id = ?", (persona_id,))
-
-    def purge_all(self, persona_id: str) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM personality_scores WHERE persona_id = ?", (persona_id,))
-            self._conn.execute("DELETE FROM personality_log WHERE persona_id = ?", (persona_id,))
-            self._conn.execute("DELETE FROM personality_relationships WHERE persona_id = ?", (persona_id,))
 
 
 class PersonalityManager:
@@ -390,9 +387,7 @@ class PersonalityManager:
     def proactive_multiplier(self, now: datetime | None = None) -> float:
         if not self.config.enabled:
             return 1.0
-        values = self.scores(now)
-        multiplier = 1.0 + (values["sociability"] - 50) / 100 * 0.6 + (values["clinginess"] - 50) / 100 * 0.4
-        return max(0.3, min(2.0, multiplier))
+        return greeting_multiplier(self.scores(now))
 
     # -------------------- 生气 / 哄 --------------------
 
@@ -410,11 +405,8 @@ class PersonalityManager:
         if hours > self.config.sulk_grace_hours and sulk > 0:
             decay = (hours - self.config.sulk_grace_hours) * self.config.sulk_decay_per_hour
             sulk = max(0.0, sulk - decay)
-            if sulk <= 0:
-                self.store.clear_relationship(self.persona_id, user_id)
-                return 0.0, ""
-            self.store.set_relationship(self.persona_id, user_id, sulk, reason, now)
-        return sulk, reason
+        # updated_at 锚定最后一次真实互动；读取报告、采样风格都不能重开宽限期。
+        return (sulk, reason) if sulk > 0 else (0.0, "")
 
     def trigger_sulk(self, user_id: str, reason: str, now: datetime | None = None) -> float:
         if not self.config.enabled or not self.config.sulk_enabled:
@@ -480,9 +472,6 @@ class PersonalityManager:
             return False
         sulk, _ = self.sulk_state(user_id, now)
         return sulk >= self.config.proactive_suppression_threshold
-
-    def purge_all(self) -> None:
-        self.store.purge_all(self.persona_id)
 
     def format_sulk(self, user_id: str, now: datetime | None = None) -> str:
         sulk, reason = self.sulk_state(user_id, now)
@@ -582,14 +571,16 @@ class PersonalityManager:
 
     def adjust_style(
         self, style: str, *, user_id: str | None = None, rng: random.Random | None = None,
+        now: datetime | None = None,
     ) -> str:
         """根据人格微调回复风格；调用方仍可用情绪/生活覆盖。"""
         if not self.config.enabled:
             return style
-        values = self.scores()
+        now = now or self.now_fn()
+        values = self.scores(now)
         rng = rng or self.rng
         if user_id:
-            sulk, _ = self.sulk_state(user_id)
+            sulk, _ = self.sulk_state(user_id, now)
             if sulk >= self.config.sulk_threshold:
                 return "tiny" if sulk >= 60 else "one"
         if values["laziness"] >= 70 and style in {"two", "burst"} and rng.random() < 0.5:

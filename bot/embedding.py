@@ -16,6 +16,15 @@ def pack_embedding(vec: np.ndarray) -> bytes:
     return np.asarray(vec, dtype=np.float32).tobytes()
 
 
+def pack_index_vectors(vectors: np.ndarray, count: int) -> list[bytes]:
+    matrix = np.asarray(vectors, dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[0] != count or matrix.shape[1] == 0:
+        raise ValueError("向量服务返回的数量或维度不匹配")
+    if not np.isfinite(matrix).all() or not matrix.any(axis=1).all():
+        raise ValueError("向量服务返回了不可用于余弦检索的向量")
+    return [pack_embedding(v) for v in matrix]
+
+
 def unpack_embedding(blob: bytes) -> np.ndarray:
     return np.frombuffer(blob, dtype=np.float32)
 

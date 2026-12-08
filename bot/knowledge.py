@@ -3,21 +3,33 @@ from __future__ import annotations
 import hashlib
 import heapq
 import logging
+import os
 import sqlite3
+import stat
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import numpy as np
 
 from .config import KnowledgeConfig
-from .embedding import EmbeddingClient, cosine_scores, pack_embedding, unpack_embedding
-from .memory import extract_tokens, keyword_relevance
+from .embedding import EmbeddingClient, pack_index_vectors
+from .retrieval import retrieval_scores
 
 SUPPORTED_EXTENSIONS = {".md", ".txt"}
 IGNORED_FILENAMES = {"readme.txt"}
 logger = logging.getLogger(__name__)
+
+
+class SyncStats(TypedDict):
+    indexed: int
+    skipped: int
+    removed: int
+    chunks: int
+    errors: NotRequired[dict[str, str]]
 
 
 @dataclass
@@ -95,59 +107,87 @@ class KnowledgeBase:
     def _chunking_key(self) -> str:
         return f"{self.config.chunk_size}/{self.config.chunk_overlap}"
 
-    async def sync(self, embedding: EmbeddingClient | None, *, commit: bool = True) -> dict[str, int]:
-        """扫描知识库目录：新增或变更的文件重新切分，已删除的文件移除索引，缺失的向量补算。"""
+    async def sync(
+        self, embedding: EmbeddingClient | None, *, commit: bool = True, strict: bool = True,
+        refresh_vectors: bool = False,
+    ) -> SyncStats:
+        """候选人设默认全有或全无。普通同步可隔离坏文件，向量失败时仍索引文字。"""
         kb_dir = self.config.dir
         kb_dir.mkdir(parents=True, exist_ok=True)
         chunking = self._chunking_key()
-        stats = {"indexed": 0, "skipped": 0, "removed": 0, "chunks": 0}
+        stats: SyncStats = {"indexed": 0, "skipped": 0, "removed": 0, "chunks": 0}
+        errors: dict[str, str] = {}
+
+        async def vectors_for(rel: str, chunks: list[str]) -> list[bytes] | None:
+            if embedding is None or not chunks:
+                return None
+            try:
+                vectors = await embedding.embed_texts(chunks)
+                return pack_index_vectors(vectors, len(chunks))
+            except sqlite3.Error:
+                raise
+            except Exception as exc:
+                if strict:
+                    raise
+                errors[rel] = f"仅关键词索引（{type(exc).__name__}）"
+                return None
 
         existing = {
             r["file_path"]: (r["sha256"], r["chunking"])
             for r in self._conn.execute("SELECT file_path, sha256, chunking FROM kb_files")
         }
-        current = {
-            path.relative_to(kb_dir).as_posix(): path
-            for path in sorted(kb_dir.rglob("*"))
-            if path.is_file()
-            and path.suffix.lower() in SUPPORTED_EXTENSIONS
-            and path.name.lower() not in IGNORED_FILENAMES
-        }
+        def scan_error(exc: OSError) -> None:
+            path = Path(exc.filename) if exc.filename else kb_dir
+            if strict or path == kb_dir:
+                raise exc
+            errors[path.relative_to(kb_dir).as_posix()] = f"目录扫描失败（{type(exc).__name__}）"
 
         changed: dict[str, tuple[str, list[str], list[bytes | None]]] = {}
-        for rel, path in current.items():
-            content = path.read_text(encoding="utf-8")
+        readable: set[str] = set()
+        # rglob suppresses directory errors, which could silently commit an
+        # incomplete candidate or mistake an unreadable root for an empty KB.
+        paths = (Path(root) / name for root, _, names in os.walk(kb_dir, onerror=scan_error) for name in names)
+        for path in sorted(paths):
+            if path.suffix.lower() not in SUPPORTED_EXTENSIONS or path.name.lower() in IGNORED_FILENAMES:
+                continue
+            rel = path.relative_to(kb_dir).as_posix()
+            try:
+                if not stat.S_ISREG(path.stat().st_mode):
+                    continue
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                if strict:
+                    raise
+                errors[rel] = f"读取失败（{type(exc).__name__}）"
+                continue
+            readable.add(rel)
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if existing.get(rel) == (digest, chunking):
+            if not refresh_vectors and existing.get(rel) == (digest, chunking):
                 stats["skipped"] += 1
                 continue
             chunks = split_text_chunks(content, self.config.chunk_size, self.config.chunk_overlap)
-            blobs: list[bytes | None] = [None] * len(chunks)
-            if embedding is not None and chunks:
-                blobs = [pack_embedding(v) for v in await embedding.embed_texts(chunks)]
-                if len(blobs) != len(chunks):
-                    raise ValueError("向量服务返回的知识文本块数量不匹配")
+            blobs = await vectors_for(rel, chunks) or [None] * len(chunks)
             changed[rel] = (digest, chunks, blobs)
             stats["indexed"] += 1
             stats["chunks"] += len(chunks)
 
         updates: list[tuple[bytes, int]] = []
         if embedding is not None:
-            missing = [
-                r for r in self._conn.execute(
-                    "SELECT id, content, file_path FROM kb_chunks WHERE embedding IS NULL ORDER BY id ASC"
-                )
-                if r["file_path"] in current and r["file_path"] not in changed
-            ]
-            if missing:
-                vectors = await embedding.embed_texts([r["content"] for r in missing])
-                if len(vectors) != len(missing):
-                    raise ValueError("向量服务返回的知识文本块数量不匹配")
-                updates = [(pack_embedding(v), r["id"]) for r, v in zip(missing, vectors)]
+            missing: dict[str, list[sqlite3.Row]] = {}
+            for row in self._conn.execute(
+                "SELECT id, content, file_path FROM kb_chunks WHERE embedding IS NULL ORDER BY id ASC"
+            ):
+                rel = row["file_path"]
+                if rel in readable and rel not in changed:
+                    missing.setdefault(rel, []).append(row)
+            for rel, rows in missing.items():
+                blobs = await vectors_for(rel, [r["content"] for r in rows])
+                if blobs is not None:
+                    updates.extend((blob, r["id"]) for blob, r in zip(blobs, rows))
 
         # No writes or awaits until all candidate files and embeddings are ready.
         with self._conn if commit else nullcontext():
-            for rel in existing.keys() - current.keys():
+            for rel in existing.keys() - readable:
                 self._conn.execute("DELETE FROM kb_chunks WHERE file_path = ?", (rel,))
                 self._conn.execute("DELETE FROM kb_files WHERE file_path = ?", (rel,))
                 stats["removed"] += 1
@@ -162,6 +202,10 @@ class KnowledgeBase:
                     [(rel, idx, chunk, blob) for idx, (chunk, blob) in enumerate(zip(chunks, blobs))],
                 )
             self._conn.executemany("UPDATE kb_chunks SET embedding = ? WHERE id = ?", updates)
+        if errors:
+            stats["errors"] = errors
+            for rel, reason in errors.items():
+                logger.warning("知识库降级 %s：%s", rel, reason)
         return stats
 
     def list_files(self) -> list[tuple[str, int]]:
@@ -186,22 +230,14 @@ class KnowledgeBase:
         if top_k <= 0:
             return []
         started = time.perf_counter()
-        columns = ", embedding" if query_embedding is not None else ""
+        column = "embedding" if query_embedding is not None else "NULL AS embedding"
         rows = self._conn.execute(
-            f"SELECT id, file_path, chunk_index, content{columns} FROM kb_chunks ORDER BY id"
+            f"SELECT id, file_path, chunk_index, content, {column} FROM kb_chunks ORDER BY id"
         ).fetchall()
         if not rows:
             return []
 
-        if query_embedding is not None:
-            missing = [r["id"] for r in rows if r["embedding"] is None]
-            if missing:
-                raise RuntimeError(f"知识库文本块 {missing[:10]} 缺少向量，语义检索前必须先同步知识库")
-            matrix = np.stack([unpack_embedding(r["embedding"]) for r in rows])
-            scores = cosine_scores(query_embedding, matrix).tolist()
-        else:
-            query_tokens = extract_tokens(query)
-            scores = [keyword_relevance(query_tokens, r["content"]) for r in rows]
+        scores = retrieval_scores(query, query_embedding, [(r["content"], r["embedding"]) for r in rows])
 
         hits = (
             KnowledgeChunk(

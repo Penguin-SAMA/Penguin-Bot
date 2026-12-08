@@ -202,7 +202,7 @@ class SulkTest(PersonalityTestBase):
         context = self.manager.prompt_context("u", now)
         assert context is not None
         self.assertIn("生", context)
-        self.assertEqual(self.manager.adjust_style("burst", user_id="u"), "one")
+        self.assertEqual(self.manager.adjust_style("burst", user_id="u", now=now), "one")
 
     def test_comfort_reduces_and_clears(self) -> None:
         now = datetime(2026, 12, 7, 10, 0)
@@ -221,10 +221,16 @@ class SulkTest(PersonalityTestBase):
 
     def test_sulk_decays_over_time(self) -> None:
         now = datetime(2026, 12, 7, 10, 0)
-        self.manager.trigger_sulk("u", "被忽略了", now)
-        before = self.manager.sulk_state("u", now)[0]
-        later = self.manager.sulk_state("u", now + timedelta(hours=8))
-        self.assertLess(later[0], before)
+        initial = self.manager.trigger_sulk("u", "被忽略了", now)
+        row = self.manager.store.get_relationship("p1", "u")
+        for hours in (6, 8, 9, 10, 48):
+            with self.subTest(hours=hours):
+                later = now + timedelta(hours=hours)
+                self.manager.format_sulk("u", later)
+                self.manager.suppresses_proactive("u", later)
+                score = max(0, initial - max(0, hours - 6) * 2)
+                self.assertEqual(self.manager.sulk_state("u", later), (score, "被忽略了" if score else ""))
+                self.assertEqual(self.manager.store.get_relationship("p1", "u"), row)
 
     def test_report_and_reset_show_sulk(self) -> None:
         now = datetime(2026, 12, 7, 10, 0)
@@ -256,5 +262,5 @@ class PersonalityRuntimePromptTest(PersonalityTestBase):
             self.assertTrue(any(line in dynamic for line in context.splitlines()))
 
     def test_real_persona_has_disposition(self) -> None:
-        persona = load_persona(ROOT / "persona.yaml")
+        persona = load_persona(ROOT / "persona.example.yaml")
         self.assertEqual(len(persona.disposition.values()), 6)

@@ -9,25 +9,33 @@ ROOT = Path(__file__).resolve().parent
 
 def _self_update() -> None:
     """启动前从 GitHub 检查更新；有更新时拉取并重启自身以加载新代码。"""
-    if os.environ.get("PENGUIN_BOT_SKIP_UPDATE") == "1":
-        return
-    from bot.updater import SKIP_ENV, check_and_update, install_requirements
+    from bot.updater import SKIP_ENV, check_and_update, install_requirements, recover_pending_update
 
-    result = check_and_update(ROOT)
-    if result.status == "updated":
+    result = recover_pending_update(ROOT)
+    if result is None and os.environ.get(SKIP_ENV) != "1":
+        from bot.run_status import STATUS_ENV, STATUS_RELATIVE_PATH, read_status
+
+        if read_status(Path(os.getenv(STATUS_ENV, ROOT / STATUS_RELATIVE_PATH))) is not None:
+            raise SystemExit("机器人正在运行；请先停止后再启动。")
+        result = check_and_update(ROOT)
+    if result is None:
+        return
+    if result.status == "blocked":
+        raise SystemExit(result.detail)
+    if result.status in {"updated", "recovered"}:
         print(f"  {result.detail}")
         if result.requirements_changed:
             ok, detail = install_requirements(ROOT, sys.executable)
             if not ok:
                 print(f"  依赖安装失败，继续用当前依赖启动：{detail}")
-                return
         os.environ[SKIP_ENV] = "1"
         os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     elif result.status == "error":
         print(f"  自动更新已跳过：{result.detail}")
 
 
-_self_update()
+if __name__ == "__main__":
+    _self_update()
 
 import asyncio  # noqa: E402
 import logging  # noqa: E402

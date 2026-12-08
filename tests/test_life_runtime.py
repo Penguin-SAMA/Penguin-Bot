@@ -6,7 +6,6 @@ import unittest
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
-from bot.config import LifeConfig
 from bot.onebot import QQBotServer
 from bot.schemas import LifePlan, LifePlanItem, LifeSummary, PersonalityDelta
 from tests.support import FakeNapCat, connect_napcat, fresh_dir, write_config, write_persona
@@ -15,7 +14,7 @@ from tests.support import FakeNapCat, connect_napcat, fresh_dir, write_config, w
 class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         work = fresh_dir(f"life_runtime_{self._testMethodName}")
-        self.now = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
+        self.now = datetime(2024, 12, 2, 10)
         self.day = self.now.date().isoformat()
         self.llm = Mock(
             chat=AsyncMock(return_value="收到"),
@@ -41,6 +40,7 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
             ),
             write_persona(work),
             llm_factory=lambda *_: self.llm,
+            now_fn=lambda: self.now,
         )
         self.bot.life.rng = random.Random(0)
         self.task = asyncio.create_task(self.bot.serve_forever())
@@ -59,28 +59,41 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
             self.bot.close()
 
     async def test_plan_and_summary_are_persisted(self):
+        wish = "周末去山顶看日出"
+        self.bot.life.add_wish(wish, self.now)
         await self.bot._run_life_plan(self.now)
         items = self.bot.life.summary_items(self.day)
         self.assertEqual([item.title for item in items], ["上班", "收拾房间"])
         self.llm.plan_day.assert_awaited_once()
+        self.assertIn(wish, self.llm.plan_day.await_args.args[0][-1]["content"])
+        await self.peer.send_text("/数据说明")
+        notice = await self.peer.next_text(timeout=5)
+        self.assertIn("愿望", notice)
+        self.assertIn("总结模型", notice)
 
-        # 模拟已经入夜：把入睡时间改到一小时前，再跑总结任务
-        self.bot.life.store.update_day(
-            self.bot.life.persona_id, self.day,
-            sleep_at=self.now - timedelta(hours=1), status="planned",
-            updated_at=self.now,
-        )
+        # 午夜已过，但 04:00 之前仍属于前一生活日。
+        self.now = datetime(2024, 12, 3, 3, 59)
         await self.bot._run_life_summary(self.now)
         summary = self.bot.life.store.get_summary(self.bot.life.persona_id, self.day)
         self.assertIsNotNone(summary)
         self.assertIn("收拾", summary["diary"])
+        self.assertEqual(datetime.fromisoformat(summary["created_at"]), self.now)
         self.llm.summarize_day.assert_awaited_once()
+        self.assertIn(wish, self.llm.summarize_day.await_args.args[0][-1]["content"])
         self.assertGreater(self.bot.personality.scores(self.now)["sociability"], 60)
 
         await self.peer.send_text("/日记")
         self.assertIn("今天上班", await self.peer.next_text(timeout=5))
         await self.peer.send_text("/生活")
-        self.assertIn("生活", await self.peer.next_text(timeout=5))
+        self.assertIn(self.day, await self.peer.next_text(timeout=5))
+
+        self.now += timedelta(minutes=1)
+        await self.peer.send_text("/日记")
+        self.assertIn("2024-12-03 还没有写日记", await self.peer.next_text(timeout=5))
+        await self.peer.send_text("/日记 昨天")
+        self.assertIn("今天上班", await self.peer.next_text(timeout=5))
+        await self.peer.send_text("/生活")
+        self.assertIn("2024-12-03", await self.peer.next_text(timeout=5))
 
     async def test_plan_failure_uses_routine_fallback_and_chat_keeps_working(self):
         self.llm.plan_day.side_effect = RuntimeError("offline")
@@ -93,8 +106,8 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.peer.next_text(timeout=5), "收到")
 
     async def test_single_style_merges_newlines_into_one_message(self):
-        await self.bot._send_reply_with_rhythm(
-            self.peer_id, "第一句\n第二句\n第三句", None, reply_style="one",
+        await self.bot._deliver_model_reply(
+            self.peer_id, "第一句\n第二句\n第三句", reply_style="one",
         )
         text = await self.peer.next_text(timeout=5)
         self.assertIn("第一句", text)
@@ -110,13 +123,10 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.bot.config.proactive.quiet_hours_start = 0
         self.bot.config.proactive.quiet_hours_end = 0
         uid = self.bot.state_user_id(self.peer_id)
-        message_id = self.bot.memory.add_message(uid, "user", "我去忙了")
-        now = datetime.now().replace(hour=19, minute=30, second=0, microsecond=0)
-        with self.bot.memory.conn:
-            self.bot.memory.conn.execute(
-                "UPDATE messages SET created_at = ? WHERE id = ?",
-                ((now - timedelta(hours=8)).isoformat(timespec="seconds"), message_id),
-            )
+        self.bot.memory.add_message(uid, "user", "我去忙了")
+        busy = self.now.replace(hour=19, minute=30)
+        self.assertIsNone(self.bot._life_reason(self.peer_id, busy, 0))  # 示例人设正在做饭
+        now = self.now = busy + timedelta(hours=1)
         self.bot.life.rng = random.Random(0)
         self.bot.life.ensure_day(now)
         self.bot.life.rng = Mock()
@@ -128,6 +138,53 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.peer.next_text(timeout=5), "收到")
         self.llm.chat.assert_awaited_once()
         self.assertIn("想主动", self.llm.chat.await_args.args[0][-1]["content"])
+        self.assertEqual(self.bot.memory.get_last_message_time(uid), self.now)
+
+    async def test_reminder_uses_same_clock_for_validation_and_delivery(self):
+        await self.peer.send_text("/提醒 2024-12-02 10:01 吃药")
+        self.assertIn("已记下提醒", await self.peer.next_text(timeout=5))
+        self.bot.config.proactive.enabled = True
+        self.bot.config.proactive.quiet_hours_start = 9
+        self.bot.config.proactive.quiet_hours_end = 12
+        self.now += timedelta(minutes=1)
+        stats = await self.bot.proactive.tick_once(self.now, self.bot)
+        self.assertEqual(stats["reminders_sent"], 1)
+        self.assertEqual(await self.peer.next_text(timeout=5), "收到")
+
+    async def test_late_bedtime_is_independent_of_quiet_and_silent_windows(self):
+        uid = self.bot.state_user_id(self.peer_id)
+        self.bot.memory.add_message(uid, "user", "先去忙了")
+        self.bot.config.proactive.enabled = True
+        self.bot.config.life.proactive_chance_per_check = 1.0
+        self.bot.config.life.deep_sleep_enabled = True  # 01:00–06:00
+        day = self.bot.life.ensure_day(self.now)
+        bedtime = datetime(2024, 12, 3, 4, 30)
+        self.bot.life.store.update_day(day.persona_id, day.day, sleep_at=bedtime, sleep_decided=True)
+
+        self.now = bedtime - timedelta(minutes=15)  # 已换生活日，昨晚的熬夜尚未结束
+        self.assertFalse(self.bot.life.snapshot(self.now).asleep)
+        self.assertFalse(self.bot._in_deep_sleep())
+        self.assertGreater(self.bot._emotion_state("awake", self.now).energy, 40)
+        self.assertIsNotNone(self.bot._life_reason(self.peer_id, self.now, 0))
+
+        self.bot.config.proactive.quiet_hours_start = 23
+        self.bot.config.proactive.quiet_hours_end = 8
+        self.assertIsNone(self.bot._life_reason(self.peer_id, self.now, 0))
+        self.assertFalse(self.bot._in_deep_sleep())
+        self.bot.config.proactive.quiet_hours_start = self.bot.config.proactive.quiet_hours_end = 0
+
+        self.now = bedtime
+        self.assertTrue(self.bot.life.snapshot(self.now).asleep)
+        self.assertTrue(self.bot._in_deep_sleep())
+        self.assertLess(self.bot._emotion_state("asleep", self.now).energy, 40)
+        self.assertIsNone(self.bot._life_reason(self.peer_id, self.now, 0))
+
+        self.bot.config.life.deep_sleep_enabled = False
+        self.assertFalse(self.bot._in_deep_sleep())
+        self.assertTrue(self.bot.life.snapshot(self.now).asleep)
+        self.bot.config.life.enabled = False
+        self.bot.config.emotion.sleep_start_hour = self.bot.config.emotion.sleep_end_hour = 0
+        self.assertGreater(self.bot._emotion_state("fallback", self.now).energy, 40)
 
     async def test_wish_commands(self):
         await self.peer.send_text("/愿望 加 周末去吃拉面")
@@ -141,30 +198,44 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("最近完成", await self.peer.next_text(timeout=5))
 
     async def test_deep_sleep_records_chat_without_reply_but_keeps_commands(self):
-        now = datetime.now()
-        self.bot.life.ensure_day(now)
-        self.bot.life.store.update_day(
-            self.bot.life.persona_id, self.bot.life.resolve_day(now),
-            sleep_at=now - timedelta(hours=1), updated_at=now,
-        )
+        self.now = datetime(2024, 12, 3, 2)
         self.bot.config.life.deep_sleep_enabled = True
-        self.bot.config.life.deep_sleep_start = (now - timedelta(minutes=30)).strftime("%H:%M")
-        self.bot.config.life.deep_sleep_end = (now + timedelta(minutes=30)).strftime("%H:%M")
         uid = self.bot.state_user_id(self.peer_id)
 
         await self.peer.send_text("睡不着，在吗")
         with self.assertRaises(TimeoutError):
             await self.peer.next_action(timeout=1.5)
         self.llm.chat.assert_not_awaited()
-        self.assertEqual(self.bot.memory.get_recent_messages(uid, limit=1)[0].content, "睡不着，在吗")
+        recorded = self.bot.memory.get_recent_messages(uid, limit=1)[0]
+        self.assertEqual(recorded.content, "睡不着，在吗")
+        self.assertEqual(recorded.created_at, self.now)
 
         await self.peer.send_text("/使用菜单")
         self.assertIn("使用菜单", await self.peer.next_text(timeout=5))
 
-        self.bot.config.life.deep_sleep_start = (now + timedelta(minutes=60)).strftime("%H:%M")
-        self.bot.config.life.deep_sleep_end = (now + timedelta(minutes=120)).strftime("%H:%M")
+        self.now = self.now.replace(hour=6)
         await self.peer.send_text("醒了")
         self.assertEqual(await self.peer.next_text(timeout=5), "收到")
+
+    async def test_silent_message_cannot_commit_an_in_progress_index_switch(self):
+        self.now = datetime(2024, 12, 3, 2)
+        self.bot.config.life.deep_sleep_enabled = True
+        uid = self.bot.state_user_id(self.peer_id)
+        conn = self.bot.memory.conn
+        async with self.bot._gate.write():
+            conn.execute("INSERT INTO meta(key, value) VALUES ('index-candidate', 'unpublished')")
+            try:
+                self.bot._receive_message(self.peer_id, "晚安")
+                await asyncio.sleep(0)
+                self.assertTrue(conn.in_transaction)
+                self.assertEqual(self.bot.memory.get_recent_messages(uid, 1), [])
+            finally:
+                conn.rollback()
+        async with asyncio.timeout(2):
+            while not self.bot.memory.get_recent_messages(uid, 1):
+                await asyncio.sleep(0)
+        self.assertIsNone(self.bot.memory.get_meta("index-candidate"))
+        self.assertEqual(self.bot.memory.get_recent_messages(uid, 1)[0].content, "晚安")
 
     @property
     def peer_id(self) -> int:

@@ -47,7 +47,7 @@ class ConfigTest(unittest.TestCase):
         self.assertFalse(cfg.vision.enabled)
 
     def test_persona_loads(self) -> None:
-        persona = load_persona(ROOT / "persona.yaml")
+        persona = load_persona(ROOT / "persona.example.yaml")
         self.assertEqual(persona.name, "大肥鱼")
         self.assertGreater(len(persona.examples), 0)
 
@@ -196,10 +196,15 @@ class MemoryStoreTest(unittest.TestCase):
         keyword_hits = self.store.get_relevant_memories("u", "橘猫最近", 1, None)
         self.assertEqual(keyword_hits[0].content, "养了一只橘猫")
 
-    def test_semantic_search_requires_complete_vectors(self) -> None:
-        self.store.add_memory("u", "没有向量的记忆", "other", 3, None)
-        with self.assertRaises(RuntimeError):
-            self.store.get_relevant_memories("u", "查询", 3, np.ones(3, dtype=np.float32))
+    def test_semantic_search_falls_back_only_for_unusable_rows(self) -> None:
+        query = np.array([1.0, 0.0], dtype=np.float32)
+        semantic = self.store.add_memory("u", "团团的晚餐时间", "other", 3, pack_embedding(query))
+        missing = self.store.add_memory("u", "橘猫", "other", 3)
+        wrong_size = self.store.add_memory("u", "橘猫新窝", "other", 3, b"old")
+        # A usable vector scores by meaning, even if its text matches exactly.
+        self.store.add_memory("u", "橘猫猫粮", "other", 3, pack_embedding(-query))
+        hits = self.store.get_relevant_memories("u", "橘猫", 3, query)
+        self.assertEqual({m.id for m in hits}, {semantic, missing, wrong_size})
 
 
 class EmbeddingMathTest(unittest.TestCase):
@@ -263,6 +268,8 @@ class EmotionTest(unittest.TestCase):
             night = datetime(2026, 11, 29, 2, 0)
             s0 = emo.get_state("u", now=night)
             self.assertLess(s0.energy, 40.0)
+            self.assertIn("当前状态", emo.format_status("u", "测试", night))
+            self.assertIsNone(store.conn.execute("SELECT mood FROM bot_state WHERE user_id='u'").fetchone())
 
             self.assertEqual(emo.parse_and_apply_reply("u", "太好了\n<s +10,-2,5|超开心|他今天夸我了>", night), "太好了")
             s1 = emo.get_state("u", now=night)
@@ -390,7 +397,7 @@ class PromptTest(unittest.TestCase):
         return [ChatMessage(i, "u", role, text, now, False) for i, (role, text) in enumerate(pairs)]
 
     def test_cache_layout_puts_context_on_latest_user_message(self) -> None:
-        persona = load_persona(ROOT / "persona.yaml")
+        persona = load_persona(ROOT / "persona.example.yaml")
         static = build_static_system_prompt(persona, [], [], True, True, [])
         history = self._history(("user", "早"), ("assistant", "早呀"), ("user", "今天好累"))
         ctx1 = build_dynamic_turn_context([], [], None, None, datetime(2026, 11, 29, 12, 0))
@@ -544,7 +551,7 @@ class TTSTest(unittest.TestCase):
         self.assertEqual(prepare_speech_text(raw), "十点也太狠了。吃饭了没 快去吃")
 
     def test_prompt_includes_voice_rule_when_enabled(self) -> None:
-        persona = load_persona(ROOT / "persona.yaml")
+        persona = load_persona(ROOT / "persona.example.yaml")
         without_voice = build_static_system_prompt(persona, [], [], True, True, [], enable_voice=False)
         with_voice = build_static_system_prompt(persona, [], [], True, True, [], enable_voice=True)
         self.assertNotIn("[voice]", without_voice)
@@ -678,7 +685,7 @@ class SmartStickerAndPersonaAdaptTest(unittest.TestCase):
             r2 = gm.add_persona_rule("u", "不要总是用哈哈开头")
             self.assertEqual([r.rule for r in gm.list_persona_rules("u")], ["称呼对方为老板", "不要总是用哈哈开头"])
 
-            persona = load_persona(ROOT / "persona.yaml")
+            persona = load_persona(ROOT / "persona.example.yaml")
             sys_prompt = build_static_system_prompt(
                 persona,
                 [],
@@ -762,7 +769,7 @@ class PersonaPackTest(unittest.TestCase):
         workspace = tmp / "ws"
         workspace.mkdir()
         shutil.copytree(ROOT / "personas", workspace / "personas")
-        shutil.copy2(ROOT / "persona.yaml", workspace / "persona.yaml")
+        shutil.copy2(ROOT / "persona.example.yaml", workspace / "persona.yaml")
 
         # 用户私有知识库文档与私有表情包
         kb_dir = workspace / "knowledge"
@@ -817,7 +824,8 @@ class PersonaPackTest(unittest.TestCase):
             self.assertEqual(res.sticker_count, 1)
             self.assertTrue(res.default_voice_path.endswith("normal.wav"))
             self.assertIn("害羞", res.emotion_refs)
-            self.assertEqual(load_persona(workspace / "persona.yaml").owner_call, "凤凰院")
+            self.assertEqual(load_persona(workspace / "data" / "active_persona" / "persona.yaml").owner_call, "凤凰院")
+            self.assertEqual((workspace / "persona.yaml").read_bytes(), (ROOT / "persona.example.yaml").read_bytes())
             self.assertEqual(read_active_pack(workspace / "data")["id"], "kurisu")  # type: ignore[index]
 
             asyncio.run(kb.sync(None))
