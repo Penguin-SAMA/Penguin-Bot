@@ -407,6 +407,28 @@ class MemoryStore:
         ).fetchone()
         return None if row is None else datetime.fromisoformat(row["created_at"])
 
+    def get_last_user_message_time(self, user_id: str) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT created_at FROM messages WHERE user_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        return None if row is None else datetime.fromisoformat(row["created_at"])
+
+    def get_messages_between(
+        self, user_id: str, start: datetime, end: datetime, limit: int = 100,
+    ) -> list[ChatMessage]:
+        rows = self._conn.execute(
+            """
+            SELECT id, user_id, role, content, created_at, summarized
+            FROM messages
+            WHERE user_id = ? AND created_at >= ? AND created_at <= ?
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (user_id, start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds"), limit),
+        ).fetchall()
+        return [_row_to_message(r) for r in rows]
+
     def get_unsummarized_messages(self, user_id: str, limit: int) -> list[ChatMessage]:
         rows = self._conn.execute(
             """

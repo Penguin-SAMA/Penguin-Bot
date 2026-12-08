@@ -225,8 +225,10 @@ proactive:
   # 明确设定的日程提醒仍会按时触发。
   quiet_hours_start: 23
   quiet_hours_end: 8
-  # 距离上次聊天超过多少小时，才可能触发一次主动问候。
-  min_idle_hours: 12.0
+  # “沉默”按哪种消息计时：user=只看你发的消息（推荐，更像真人想念）；any=任何消息。
+  idle_reference: "user"
+  # 距离上次你发消息超过多少小时，才可能触发一次主动问候。
+  min_idle_hours: 6.0
   # 每天最多主动发几次闲聊问候（不含日程提醒）。
   max_daily_proactive: 2
   # 模型判断本次不适合打扰后，间隔多少分钟再问一次模型。
@@ -241,13 +243,17 @@ proactive:
 chat:
   # 你连续发多条短消息时，等待这么多秒再合并处理，避免逐条回复。
   debounce_seconds: 2.5
-  # 是否把一条回复按换行拆成多条短消息发送（更像真人聊天）。
+  # 是否允许把一条回复按换行拆成多条短消息发送。
   split_reply: true
   # 拆条发送时每条之间的模拟打字间隔（秒）：最小 / 最大，会随机取值。
   typing_delay_min: 0.5
   typing_delay_max: 1.4
   # 单次回复最多拆成几条，避免刷屏。
   max_reply_chunks: 4
+  # 即使模型写了多行，也有概率合并成一条发送，避免固定拆成 3~4 条。
+  merge_chunks_probability: 0.7
+  # 每轮回复风格采样权重：one=一句话 / two=短两句 / burst=自然分条 / tiny=几个字。
+  reply_style_weights: {one: 0.55, two: 0.3, burst: 0.1, tiny: 0.05}
 
 # --------------------------------------------------------------------------
 # 记忆与数据库
@@ -312,3 +318,78 @@ growth:
   max_persona_rules: 15
   # 反思所用模型：留空复用主模型；想省钱可换便宜模型。
   reflection_model: ""
+
+# --------------------------------------------------------------------------
+# 日历（节假日与调休）
+# --------------------------------------------------------------------------
+calendar:
+  # 节假日：支持 "2026-10-01" 与 "2026-10-01..2026-10-07" 两种写法。
+  # 只影响角色判断今天是工作日/周末/节假日；留空则只按周末规则。
+  holidays: []
+  # 调休上班日：优先级高于节假日与周末。
+  makeup_workdays: []
+  # 命名节假日：为特定节日指定不同的角色作息（key 与 persona.yaml 的 routine.named_holidays 对应）。
+  # 格式示例：{"春节": ["2027-02-06..2027-02-12"], "国庆": ["2027-10-01..2027-10-07"]}
+  holiday_names: {}
+
+# --------------------------------------------------------------------------
+# 拟人化生活模拟（动态作息、拖延、熬夜、每日后台日记）
+# --------------------------------------------------------------------------
+life:
+  # 总开关。关闭时完全不生成计划/日记，也不改变聊天行为。
+  enabled: false
+  # 多久检查一次生活状态（秒），一般 30 ~ 120。
+  check_interval_seconds: 60
+  # 凌晨几点换日：熬夜到 2 点仍算前一天。
+  day_rollover_hour: 4
+  # 起床前多少分钟开始生成当天计划。
+  plan_lead_minutes: 15
+  # 入睡后多少分钟补当天总结。
+  summary_delay_minutes: 30
+  # 每天最多安排多少件事。
+  max_plan_items: 8
+  # 空闲时每次检查触发“找点事做”的概率。
+  impulse_chance_per_tick: 0.02
+  # 满足空闲/沉默条件时，每次检查触发主动消息的概率。
+  proactive_chance_per_check: 0.05
+  # 计划/总结时注入最近几天的生活摘要。
+  recent_summary_days: 7
+  # 生活明细保留天数。
+  retention_days: 90
+  # 计划/总结所用模型：留空复用 llm.memory_model。
+  plan_model: ""
+  summary_model: ""
+  # 多主人时用哪个 QQ 的聊天做总结；0 表示 owner_qq 第一个。
+  primary_owner: 0
+  # 角色“睡着”时收到消息的回复方式：groggy=迷糊短回；normal=正常回复。
+  respond_while_asleep: "groggy"
+
+# --------------------------------------------------------------------------
+# 人格属性（慢变量：随对话与日常行为缓慢变化）
+# --------------------------------------------------------------------------
+personality:
+  # 总开关。关闭时不改变语气，也不生成 /人格 数据。
+  enabled: false
+  # 是否从日常行为（翘课/家务/熬夜）更新属性。
+  update_from_life: true
+  # 是否接受每日总结的 personality_deltas。
+  update_from_summary: true
+  # 每天向基础值回归的比例。
+  daily_reversion: 0.03
+  # 每天每轴最多变化。
+  max_daily_change: 5.0
+  # 单条总结 delta 上限。
+  max_summary_delta: 2.0
+  # 生气/哄：模型输出 [sulk:原因] 后进入需要哄的状态。
+  sulk_enabled: true
+  # 模型忘记输出标签时，是否根据「生气/恼火」+低心情兜底触发。
+  sulk_emotion_fallback: true
+  # 用户说出「不想理你 / 你根本不在乎」这类明显伤人的话时，是否兜底触发。
+  sulk_text_fallback: true
+  sulk_threshold: 40
+  sulk_grace_hours: 6
+  sulk_decay_per_hour: 2.0
+  comfort_recovery: 25
+  proactive_suppression_threshold: 40
+  # 是否在 /人格 显示 MBTI。
+  mbti_display: true

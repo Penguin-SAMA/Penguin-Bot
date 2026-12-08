@@ -15,7 +15,7 @@
 2. 角色对我的默认称呼：【例如：你 / 哥哥 / 前辈 / 老板】
 3. 严格遵守规范中的「双层拆分原则」与「YAML 字段白名单（禁止任何未知字段）」：
    - `pack.yaml`：填写完整元信息；
-   - `persona.yaml`：提炼活人感核心身份、性格比例铁律、口癖节奏、绝对禁区（去 AI 味、防 OOC）及 8~10 组高频私聊 Few-shot 示例（多行短句、无 Markdown 格式）；
+   - `persona.yaml`：提炼活人感核心身份、性格比例铁律、口癖节奏、绝对禁区（去 AI 味、防 OOC）及 8~10 组高频私聊 Few-shot 示例（长短混排，允许一句话或几个字，避免每轮固定 3 行，无 Markdown 格式）；
    - `knowledge/`：按标准分卷编写 4~8 篇 UTF-8 Markdown 设定考据与台词库，每个小节控制在 250~450 字，确保语义向量检索精准命中。
 4. 生成完毕后，请运行校验命令确认零报错：
    `.\.venv\Scripts\python.exe -m bot.persona_pack validate personas/<角色ID>`
@@ -143,7 +143,43 @@ examples:
     assistant: |
       角色第一条短句回复
       角色第二条短句回复
+
+# 可选：生活模拟参数（不写则使用默认作息；作息段必须在 wake~sleep 之间且不重叠）
+temperament:
+  wake: "08:00"
+  sleep: "23:30"
+  procrastination: 0.35
+  forgetfulness: 0.12
+  chronotype: "neutral"
+  hobbies: ["打游戏", "追番"]
+
+routine:
+  workday:
+    - time: "09:00-18:00"
+      activity: "上班/上课"
+      availability: busy
+  weekend:
+    - time: "10:00-12:00"
+      activity: "赖床"
+      availability: free
+  # 可选：命名节日作息；key 与 config.yaml 的 calendar.holiday_names 对应
+  named_holidays:
+    春节:
+      - time: "10:00-12:00"
+        activity: "睡到自然醒"
+        availability: free
+
+# 可选：人格属性基础值（0~100）
+disposition:
+  laziness: 50
+  sociability: 50
+  imagination: 50
+  agreeableness: 50
+  temper: 50
+  clinginess: 50
 ```
+
+> 生活模拟是可选能力。`temperament` / `routine` 不写时角色仍可正常工作，只是没有固定作息背景；开启 `life.enabled` 后会按默认作息生成动态计划。命名节日需要在 `config.yaml` 的 `calendar.holiday_names` 里指定日期。
 
 ---
 

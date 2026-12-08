@@ -49,9 +49,9 @@ class EmotionState:
             return "精力充沛"
         if self.energy >= 45:
             return "状态正常"
-        if self.energy >= 25:
-            return "有点犯困"
-        return "非常困倦"
+        if self.energy >= 20:
+            return "有点累"
+        return "很疲惫"
 
 
 class EmotionStateManager:
@@ -104,20 +104,22 @@ class EmotionStateManager:
                 ),
             )
 
-    def get_state(self, user_id: str, now: datetime) -> EmotionState:
+    def get_state(self, user_id: str, now: datetime, restedness: float | None = None) -> EmotionState:
         row = self._conn.execute(
             "SELECT user_id, mood, energy, closeness, emotion_label, thought, updated_at FROM bot_state WHERE user_id = ?",
             (user_id,),
         ).fetchone()
+        rest = 1.0 if restedness is None else max(0.0, min(1.0, restedness))
+        rest_factor = 0.55 + 0.45 * rest
 
         if row is None:
             sleepy = self._is_sleep_hour(now.hour)
             state = EmotionState(
                 user_id=user_id,
                 mood=65.0,
-                energy=32.0 if sleepy else 75.0,
+                energy=(32.0 if sleepy else 75.0) * rest_factor,
                 closeness=60.0,
-                emotion_label="有点犯困" if sleepy else "平静放松",
+                emotion_label="有点累了" if sleepy else "平静放松",
                 thought="刚上线，心情还不错。",
                 updated_at=now,
             )
@@ -138,7 +140,7 @@ class EmotionStateManager:
         hours = max(0.0, (now - state.updated_at).total_seconds() / 3600.0)
         if hours >= 0.5:
             state.mood += (62.0 - state.mood) * min(0.5, hours * 0.04)
-            target_energy = 28.0 if self._is_sleep_hour(now.hour) else 80.0
+            target_energy = (28.0 if self._is_sleep_hour(now.hour) else 80.0) * rest_factor
             state.energy += (target_energy - state.energy) * min(0.6, hours * 0.12)
             if hours > 6:
                 state.closeness += (55.0 - state.closeness) * min(0.4, (hours - 6) * 0.02)
@@ -167,17 +169,17 @@ class EmotionStateManager:
             # 模型没有附带标记时做一次温和的互动更新
             if STATE_MARKUP_RE.search(reply):
                 logger.warning("回复中的状态标记格式错误，已剥离但未应用：%s", reply[-80:])
-            state.energy = _clamp(state.energy - 1.5)
+            state.energy = _clamp(state.energy - 0.5)
             state.closeness = _clamp(state.closeness + 1.0)
-            if self._is_sleep_hour(now.hour) and state.energy < 35:
-                state.emotion_label = "有点犯困"
+            if self._is_sleep_hour(now.hour) and state.energy < 20:
+                state.emotion_label = "有点累了"
 
         state.updated_at = now
         self._save_state(state)
         return clean_reply
 
-    def format_status(self, user_id: str, bot_name: str, now: datetime) -> str:
-        s = self.get_state(user_id, now=now)
+    def format_status(self, user_id: str, bot_name: str, now: datetime, restedness: float | None = None) -> str:
+        s = self.get_state(user_id, now=now, restedness=restedness)
         return (
             f"【{bot_name}的当前状态】\n"
             f"情绪：{s.emotion_label}\n"

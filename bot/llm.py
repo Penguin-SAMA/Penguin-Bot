@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from .config import LLMConfig, VisionConfig
 from .model_usage import current_chat_purpose, measured_request
-from .schemas import MemoryOps, ReflectionResult
+from .schemas import LifePlan, LifeSummary, MemoryOps, ReflectionResult
 from .stickers import parse_sticker_tags_text
 
 
@@ -135,3 +135,15 @@ class LLMClient:
             model_override or self.config.model, messages, 0.4, ReflectionResult, "reflection",
         )
         return ReflectionResult.model_validate_json(content)
+
+    async def plan_day(self, messages: list[dict[str, str]], model_override: str = "") -> LifePlan:
+        content = await self._complete_json(
+            model_override or self.config.effective_memory_model, messages, 0.8, LifePlan, "life_plan",
+        )
+        return LifePlan.model_validate_json(content)
+
+    async def summarize_day(self, messages: list[dict[str, str]], model_override: str = "") -> LifeSummary:
+        content = await self._complete_json(
+            model_override or self.config.effective_memory_model, messages, 0.6, LifeSummary, "life_summary",
+        )
+        return LifeSummary.model_validate_json(content)

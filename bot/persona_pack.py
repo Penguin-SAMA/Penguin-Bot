@@ -232,6 +232,9 @@ def dump_persona_yaml(persona: PersonaConfig) -> str:
         "speaking_style": persona.speaking_style,
         "taboos": persona.taboos,
         "examples": [{"user": ex.user, "assistant": ex.assistant} for ex in persona.examples],
+        "temperament": persona.temperament.model_dump(),
+        "routine": persona.routine.model_dump(),
+        "disposition": persona.disposition.model_dump(),
     }
     header = "# 机器人人设设定（修改后在 QQ 里发送 /重载 即可热重载，或用 /人设包 切换）\n\n"
     return header + yaml.safe_dump(payload, allow_unicode=True, sort_keys=False, width=100)

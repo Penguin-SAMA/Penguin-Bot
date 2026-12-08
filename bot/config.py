@@ -1,12 +1,54 @@
 from __future__ import annotations
 
+import re
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_CLOCK_RE = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_RANGE_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})\s*\.\.\s*(\d{4}-\d{2}-\d{2})\s*$")
+
+
+def parse_clock(value: str) -> int:
+    """把 HH:MM 解析成从午夜开始的分钟数。"""
+    match = _CLOCK_RE.match(value)
+    if match is None:
+        raise ValueError("时间必须使用 HH:MM 格式")
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def _parse_date(value: str) -> date:
+    if _DATE_RE.match(value) is None:
+        raise ValueError("日期必须使用 YYYY-MM-DD 格式")
+    return date.fromisoformat(value)
+
+
+def expand_date_specs(specs: list[str]) -> set[str]:
+    """展开 'YYYY-MM-DD' 与 'YYYY-MM-DD..YYYY-MM-DD' 两种写法。"""
+    result: set[str] = set()
+    for spec in specs:
+        raw = spec.strip()
+        if not raw:
+            continue
+        match = _DATE_RANGE_RE.match(raw)
+        if match is None:
+            result.add(_parse_date(raw).isoformat())
+            continue
+        start, end = _parse_date(match.group(1)), _parse_date(match.group(2))
+        if end < start:
+            raise ValueError(f"日期区间结束早于开始：{raw}")
+        if (end - start).days > 60:
+            raise ValueError(f"日期区间过长（最多 60 天）：{raw}")
+        cursor = start
+        while cursor <= end:
+            result.add(cursor.isoformat())
+            cursor += timedelta(days=1)
+    return result
 
 
 class _Section(BaseModel):
@@ -168,7 +210,9 @@ class ProactiveConfig(_Section):
     check_interval_seconds: int = Field(default=60, ge=10)
     quiet_hours_start: int = Field(default=23, ge=0, le=23)
     quiet_hours_end: int = Field(default=8, ge=0, le=23)
-    min_idle_hours: float = Field(default=12.0, ge=0.0)
+    # 「沉默」按用户消息还是任意消息计时；用户消息更接近真人「想你了」的节奏
+    idle_reference: Literal["user", "any"] = "user"
+    min_idle_hours: float = Field(default=6.0, ge=0.0)
     max_daily_proactive: int = Field(default=2, ge=0)
     # 模型判断本次不适合打扰（回复 SKIP）后，间隔多久才再次询问模型
     skip_cooldown_minutes: float = Field(default=120.0, ge=0.0)
@@ -182,12 +226,32 @@ class ChatConfig(_Section):
     typing_delay_min: float = Field(default=0.5, ge=0.0)
     typing_delay_max: float = Field(default=1.4, ge=0.0)
     max_reply_chunks: int = Field(default=4, ge=1)
+    # 即使模型写了多行，也有概率合并成一条发送，避免固定拆成 3~4 条
+    merge_chunks_probability: float = Field(default=0.7, ge=0.0, le=1.0)
+    # 每轮回复风格采样权重：one=一句话 / two=短两句 / burst=自然分条 / tiny=几个字
+    reply_style_weights: dict[str, float] = Field(
+        default_factory=lambda: {"one": 0.55, "two": 0.30, "burst": 0.10, "tiny": 0.05}
+    )
 
     @model_validator(mode="after")
     def _check_delay_order(self) -> ChatConfig:
         if self.typing_delay_min > self.typing_delay_max:
             raise ValueError("chat.typing_delay_min 不能大于 typing_delay_max")
         return self
+
+    @field_validator("reply_style_weights")
+    @classmethod
+    def _check_style_weights(cls, value: dict[str, float]) -> dict[str, float]:
+        allowed = {"one", "two", "burst", "tiny"}
+        unknown = set(value) - allowed
+        if unknown:
+            raise ValueError(f"chat.reply_style_weights 含未知风格：{sorted(unknown)}")
+        if any(weight < 0 for weight in value.values()):
+            raise ValueError("chat.reply_style_weights 不能为负数")
+        if sum(value.values()) <= 0:
+            raise ValueError("chat.reply_style_weights 至少要有一种风格权重大于 0")
+        return value
+
 
 
 class MemoryConfig(_Section):
@@ -237,6 +301,194 @@ class GrowthConfig(_Section):
     reflection_model: str = ""
 
 
+class LifeConfig(_Section):
+    enabled: bool = False
+    check_interval_seconds: int = Field(default=60, ge=10)
+    # 凌晨几点换日；熬夜到 2 点仍算前一天
+    day_rollover_hour: int = Field(default=4, ge=0, le=12)
+    # 起床前多久开始生成当天计划
+    plan_lead_minutes: int = Field(default=15, ge=0, le=120)
+    # 入睡后多久补当天总结
+    summary_delay_minutes: int = Field(default=30, ge=0, le=240)
+    max_plan_items: int = Field(default=8, ge=1, le=16)
+    # 空闲时每次检查触发「找点事做」的概率
+    impulse_chance_per_tick: float = Field(default=0.02, ge=0.0, le=1.0)
+    # 每次检查触发主动消息的概率（仅在满足空闲/沉默条件时）
+    proactive_chance_per_check: float = Field(default=0.05, ge=0.0, le=1.0)
+    recent_summary_days: int = Field(default=7, ge=0, le=30)
+    retention_days: int = Field(default=90, ge=7, le=3650)
+    plan_model: str = ""
+    summary_model: str = ""
+    # 多主人时用哪个 QQ 的聊天做总结；0 表示使用 owner_qq 第一个
+    primary_owner: int = Field(default=0, ge=0)
+    respond_while_asleep: Literal["groggy", "normal"] = "groggy"
+
+
+class CalendarConfig(_Section):
+    # 支持 "2026-10-01" 与 "2026-10-01..2026-10-07" 两种写法
+    holidays: list[str] = Field(default_factory=list)
+    # 调休上班日，优先级高于节假日与周末
+    makeup_workdays: list[str] = Field(default_factory=list)
+    # 命名节假日：{"春节": ["2027-02-06..2027-02-12"], "国庆": ["2027-10-01..2027-10-07"]}
+    holiday_names: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("holidays", "makeup_workdays")
+    @classmethod
+    def _check_dates(cls, value: list[str]) -> list[str]:
+        expand_date_specs(value)
+        return value
+
+    @field_validator("holiday_names")
+    @classmethod
+    def _check_named_dates(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        for name, specs in value.items():
+            if not name.strip():
+                raise ValueError("calendar.holiday_names 的键不能为空")
+            if name in {"workday", "weekend", "holiday"}:
+                raise ValueError(f"calendar.holiday_names 不能使用保留名称：{name}")
+            if len(name) > 20:
+                raise ValueError("calendar.holiday_names 的键不能超过 20 个字")
+            expand_date_specs(specs)
+        return value
+
+    def expand(self) -> tuple[set[str], set[str], dict[str, str]]:
+        holidays = expand_date_specs(self.holidays)
+        named: dict[str, str] = {}
+        for name, specs in self.holiday_names.items():
+            for day in expand_date_specs(specs):
+                named[day] = name
+        holidays |= set(named)
+        return holidays, expand_date_specs(self.makeup_workdays), named
+
+
+class RoutineSlot(_Section):
+    # "07:30-08:10"
+    time: str
+    activity: str = Field(min_length=1, max_length=80)
+    availability: Literal["free", "busy", "sleep"] = "free"
+
+    @field_validator("time")
+    @classmethod
+    def _check_time(cls, value: str) -> str:
+        match = re.match(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*[-~—–]\s*([01]?\d|2[0-3]):([0-5]\d)\s*$", value)
+        if match is None:
+            raise ValueError("routine.time 必须使用 HH:MM-HH:MM 格式")
+        if parse_clock(f"{match.group(3)}:{match.group(4)}") <= parse_clock(f"{match.group(1)}:{match.group(2)}"):
+            raise ValueError("routine.time 结束时间必须晚于开始时间")
+        return value
+
+    @property
+    def start_minute(self) -> int:
+        match = re.match(r"^\s*(\d{1,2}):(\d{2})", self.time)
+        assert match is not None
+        return int(match.group(1)) * 60 + int(match.group(2))
+
+    @property
+    def end_minute(self) -> int:
+        match = re.search(r"[-~—–]\s*(\d{1,2}):(\d{2})\s*$", self.time)
+        assert match is not None
+        return int(match.group(1)) * 60 + int(match.group(2))
+
+
+class RoutineConfig(_Section):
+    workday: list[RoutineSlot] = Field(default_factory=list)
+    weekend: list[RoutineSlot] = Field(default_factory=list)
+    holiday: list[RoutineSlot] = Field(default_factory=list)
+    # 命名节假日作息，例如 {"春节": [...], "国庆": [...]}
+    named_holidays: dict[str, list[RoutineSlot]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_overlap(self) -> RoutineConfig:
+        groups = {
+            "workday": self.workday,
+            "weekend": self.weekend,
+            "holiday": self.holiday,
+            **{f"named_holidays.{name}": slots for name, slots in self.named_holidays.items()},
+        }
+        for name, slots in groups.items():
+            ordered = sorted(slots, key=lambda slot: slot.start_minute)
+            for previous, current in zip(ordered, ordered[1:]):
+                if current.start_minute < previous.end_minute:
+                    raise ValueError(f"routine.{name} 时间段重叠：{previous.time} 与 {current.time}")
+        return self
+
+    def slots_for(self, day_kind: str, named: str | None = None) -> list[RoutineSlot]:
+        if named and named in self.named_holidays:
+            return list(self.named_holidays[named])
+        return list(getattr(self, day_kind, []) or [])
+
+
+class TemperamentConfig(_Section):
+    wake: str = "07:30"
+    sleep: str = "23:30"
+    procrastination: float = Field(default=0.35, ge=0.0, le=1.0)
+    forgetfulness: float = Field(default=0.12, ge=0.0, le=1.0)
+    chronotype: Literal["early_bird", "neutral", "night_owl"] = "neutral"
+    hobbies: list[str] = Field(default_factory=list)
+    night_activities: list[str] = Field(default_factory=list)
+
+    @field_validator("wake", "sleep")
+    @classmethod
+    def _check_clock(cls, value: str) -> str:
+        parse_clock(value)
+        return value
+
+    @property
+    def wake_minute(self) -> int:
+        return parse_clock(self.wake)
+
+    @property
+    def sleep_minute(self) -> int:
+        value = parse_clock(self.sleep)
+        return value + 1440 if value <= self.wake_minute else value
+
+
+class PersonalityConfig(_Section):
+    enabled: bool = False
+    # 是否从日常行为（翘课/家务/熬夜）更新属性
+    update_from_life: bool = True
+    # 是否接受每日总结的 personality_deltas
+    update_from_summary: bool = True
+    # 每天向基础值回归的比例
+    daily_reversion: float = Field(default=0.03, ge=0.0, le=0.5)
+    # 每天每轴最多变化
+    max_daily_change: float = Field(default=5.0, gt=0.0, le=30.0)
+    # 单条总结 delta 上限
+    max_summary_delta: float = Field(default=2.0, gt=0.0, le=10.0)
+    # 生气 / 哄
+    sulk_enabled: bool = True
+    # 模型忘记输出 [sulk:原因] 时，是否允许根据情绪标签兜底进入轻度生气
+    sulk_emotion_fallback: bool = True
+    # 用户说出明显伤人的话（如“不想理你”）时，是否允许兜底进入生气
+    sulk_text_fallback: bool = True
+    sulk_threshold: float = Field(default=40.0, ge=0.0, le=100.0)
+    sulk_grace_hours: float = Field(default=6.0, ge=0.0, le=48.0)
+    sulk_decay_per_hour: float = Field(default=2.0, ge=0.0, le=20.0)
+    comfort_recovery: float = Field(default=25.0, ge=0.0, le=100.0)
+    proactive_suppression_threshold: float = Field(default=40.0, ge=0.0, le=100.0)
+    # 是否在 /人格 显示 MBTI
+    mbti_display: bool = True
+
+
+class DispositionConfig(_Section):
+    laziness: float = Field(default=50.0, ge=0.0, le=100.0)
+    sociability: float = Field(default=50.0, ge=0.0, le=100.0)
+    imagination: float = Field(default=50.0, ge=0.0, le=100.0)
+    agreeableness: float = Field(default=50.0, ge=0.0, le=100.0)
+    temper: float = Field(default=50.0, ge=0.0, le=100.0)
+    clinginess: float = Field(default=50.0, ge=0.0, le=100.0)
+
+    def values(self) -> dict[str, float]:
+        return {
+            "laziness": self.laziness,
+            "sociability": self.sociability,
+            "imagination": self.imagination,
+            "agreeableness": self.agreeableness,
+            "temper": self.temper,
+            "clinginess": self.clinginess,
+        }
+
+
 class AppConfig(_Section):
     onebot: OneBotConfig
     llm: LLMConfig
@@ -251,6 +503,10 @@ class AppConfig(_Section):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     optimization: OptimizationConfig = Field(default_factory=OptimizationConfig)
     growth: GrowthConfig = Field(default_factory=GrowthConfig)
+    calendar: CalendarConfig = Field(default_factory=CalendarConfig)
+    life: LifeConfig = Field(default_factory=LifeConfig)
+    personality: PersonalityConfig = Field(default_factory=PersonalityConfig)
+
 
 
 class PersonaExample(_Section):
@@ -268,6 +524,29 @@ class PersonaConfig(_Section):
     speaking_style: list[str] = Field(default_factory=list)
     taboos: list[str] = Field(default_factory=list)
     examples: list[PersonaExample] = Field(default_factory=list)
+    temperament: TemperamentConfig = Field(default_factory=TemperamentConfig)
+    routine: RoutineConfig = Field(default_factory=RoutineConfig)
+    disposition: DispositionConfig = Field(default_factory=DispositionConfig)
+
+    @model_validator(mode="after")
+    def _check_routine_window(self) -> PersonaConfig:
+        wake, sleep = self.temperament.wake_minute, self.temperament.sleep_minute
+        groups = {
+            "workday": self.routine.workday,
+            "weekend": self.routine.weekend,
+            "holiday": self.routine.holiday,
+            **{f"named_holidays.{name}": slots for name, slots in self.routine.named_holidays.items()},
+        }
+        for day_kind, slots in groups.items():
+            for slot in slots:
+                # 只提示明显越界的条目；不因为人设写错就拒绝启动
+                if slot.start_minute < wake - 30 or slot.end_minute > sleep + 30:
+                    raise ValueError(
+                        f"routine.{day_kind} 的 {slot.time} 超出了作息时间 "
+                        f"{self.temperament.wake}-{self.temperament.sleep}"
+                    )
+        return self
+
 
 
 def _read_yaml(path: Path) -> dict:
