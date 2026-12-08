@@ -106,6 +106,25 @@ class DeployTests(unittest.TestCase):
     def test_render_returns_none_when_template_is_incomplete(self):
         self.assertIsNone(deploy.render_commented_config("section:\n  known: 1\n", {"section": {"known": 1, "extra": 2}}))
 
+    def test_features_command_upgrades_old_config_and_honours_answers(self):
+        self.check_config()
+        self.override(deploy, "ask_yes_no", lambda prompt, default=True, **kwargs: True)
+        deploy.configure_features()
+        data = yaml.safe_load(self.cfg.read_bytes())
+        self.assertTrue(data["life"]["enabled"])
+        self.assertTrue(data["personality"]["enabled"])
+        text = self.cfg.read_text(encoding="utf-8")
+        self.assertIn("# 拟人化生活模拟", text)
+        self.assertIn("# 人格属性", text)
+        deploy._load_runtime_config()
+
+        self.override(deploy, "ask_yes_no", lambda prompt, default=True, **kwargs: False)
+        deploy.configure_features()
+        data = yaml.safe_load(self.cfg.read_bytes())
+        self.assertFalse(data["life"]["enabled"])
+        self.assertFalse(data["personality"]["enabled"])
+        self.assertIn("# 拟人化生活模拟", self.cfg.read_text(encoding="utf-8"))
+
     def test_tts_edit_is_incremental_and_preserves_backup(self):
         self.check_config()
         self.override(deploy, "ask_yes_no", lambda *a, **k: False)

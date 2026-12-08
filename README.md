@@ -34,6 +34,26 @@ python deploy.py setup
 
 首聊成功后仍可单独调整：`python deploy.py model` 补下载本地向量模型；`python deploy.py tts` 单独修改语音方案；停机时可用 `python deploy.py persona` 导入人设包，在线时用 `/人设包 切换`。语音、识图等运行配置修改后可发 `/重载`。使用云端模型时，部署和运行无需安装 Ollama。
 
+### 更新已有配置 / 启用新功能
+
+生活模拟与人格属性默认关闭，避免更新后悄悄增加后台模型调用和聊天行为变化。已经有 `config.yaml` 的用户不需要重跑完整 `setup`：
+
+```powershell
+python deploy.py features
+```
+
+这个向导会把新版本缺失的配置字段补进现有的 `config.yaml`（保留注释，并先备份为 `config.yaml.bak`），然后询问是否启用生活模拟与人格属性；选「否」也会补全字段，之后随时可以再运行一次修改。也可以手动在 `config.yaml` 顶层加：
+
+```yaml
+life:
+  enabled: true
+
+personality:
+  enabled: true
+```
+
+改完重启机器人，或在 QQ 里发送 `/重载` 后生效。旧数据库会在启动时自动创建新表，不会清空已有的对话、记忆或人设数据。启动日志里如果看到「新功能未启用」，按提示运行 `python deploy.py features` 即可。
+
 ### 自动更新
 
 每次执行 `python deploy.py run`（包括双击桌面快捷方式）或直接运行 `main.py`，都会先检查 GitHub 上的 `Penguin-SAMA/Penguin-Bot` 有没有新提交，然后正常启动。**不需要 GitHub 账号，也不需要安装 git**：

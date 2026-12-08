@@ -6,6 +6,7 @@
     python deploy.py setup      # 最小部署
     python deploy.py run        # 启动机器人与协议端（启动前自动检查更新）
     python deploy.py doctor     # 检查环境
+    python deploy.py features   # 启用/关闭生活模拟与人格属性（更新后补全新字段）
     python deploy.py update     # 手动检查并更新到 GitHub 最新版本
 
 脚本只询问最基本配置，其余参数使用默认值（可稍后直接改 config.yaml）。
@@ -1088,6 +1089,32 @@ def _collect_tts_config(
             values[("tts", "launch_cmd")] = f'{launch_cmd} --ref-audio "{ref_audio}" --prompt-text "{prompt_text}"'
 
 
+def configure_features() -> None:
+    """单独升级配置并启用/关闭生活模拟与人格属性（无需重跑完整 setup）。"""
+    if not CONFIG_PATH.is_file():
+        raise DeployError(f"缺少 {CONFIG_PATH}，请先运行 python deploy.py setup")
+    section("新功能开关（生活模拟 / 人格属性）")
+    print("这两项默认关闭，避免更新后悄悄增加后台模型调用。")
+    print("开启后会写入带注释的完整配置，并保留你已有的设置。")
+    existing = read_existing_config()
+    values: dict[tuple[str, str], object] = {
+        ("life", "enabled"): ask_yes_no(
+            "启用生活模拟（每日计划、拖延/翘课、熬夜、后台日记）？",
+            default=_bool_default(existing, "life", "enabled", False),
+        ),
+        ("personality", "enabled"): ask_yes_no(
+            "启用人格属性（懒惰/外向/温柔等长期变化，以及生气/哄）？",
+            default=_bool_default(existing, "personality", "enabled", False),
+        ),
+    }
+    write_config_yaml(values)
+    print("配置已更新。重启机器人，或在 QQ 里发送 /重载 后生效。")
+    if not values[("life", "enabled")]:
+        print("提示：生活模拟关闭时，/生活、/日记、/愿望 不会工作。")
+    if not values[("personality", "enabled")]:
+        print("提示：人格属性关闭时，/人格 不会工作，语气也不会受属性影响。")
+
+
 def configure_tts_only() -> None:
     """单独配置或切换语音回复方案（无需重跑完整 setup）。"""
     if not CONFIG_PATH.is_file():
@@ -1641,6 +1668,7 @@ def interactive_menu() -> int:
         "请选择要执行的操作：",
         [
             ("setup", "最小部署（准备环境、填写基础配置、安装 QQ 协议端）"),
+            ("features", "启用/关闭生活模拟与人格属性（更新后补全新字段）"),
             ("run", "启动机器人与协议端"),
             ("persona", "管理或导入人设包（切换角色 / 导入 .zip / 校验模板）"),
             ("tts", "配置或部署语音回复（云端 API / 本地开源模型）"),
@@ -1653,7 +1681,7 @@ def interactive_menu() -> int:
 
 
 def _dispatch(command: str, *, extra=(), no_llbot=False, force=False, force_model=False, probe_model=False) -> int:
-    if command in {"_finish_setup", "run", "doctor", "tts", "persona"} and not _in_project_venv():
+    if command in {"_finish_setup", "run", "doctor", "tts", "persona", "features"} and not _in_project_venv():
         if VENV_PYTHON.is_file():
             flags = (["--no-llbot"] if no_llbot else []) + (["--force"] if force else []) + (["--probe-model"] if probe_model else [])
             return _run_in_venv(command, *extra, *flags)
@@ -1674,6 +1702,8 @@ def _dispatch(command: str, *, extra=(), no_llbot=False, force=False, force_mode
         download_embedding_model(force=force or force_model)
     elif command == "tts":
         configure_tts_only()
+    elif command == "features":
+        configure_features()
     elif command == "persona":
         manage_persona(extra)
     return 0
@@ -1688,7 +1718,7 @@ def main() -> int:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["setup", "run", "doctor", "model", "tts", "persona", "update", "_finish_setup"],
+        choices=["setup", "run", "doctor", "model", "tts", "persona", "features", "update", "_finish_setup"],
         help="要执行的操作，省略时显示菜单",
     )
     parser.add_argument("extra", nargs="*", help="子命令附加参数（例如 persona validate <路径>）")

@@ -1623,6 +1623,11 @@ class QQBotServer:
             self.config.tts.provider if self.config.tts.enabled else "已关闭",
             onebot.owner_qq,
         )
+        if not self.config.life.enabled or not self.config.personality.enabled:
+            logger.info(
+                "新功能未启用：运行 python deploy.py features 可选择开启生活模拟/人格属性，"
+                "或手动修改 config.yaml 后 /重载。"
+            )
         async with asyncio.TaskGroup() as tg:
             self._tg = tg
             tg.create_task(self._proactive_loop())
