@@ -212,10 +212,13 @@ class ProactiveConfig(_Section):
     quiet_hours_end: int = Field(default=8, ge=0, le=23)
     # 「沉默」按用户消息还是任意消息计时；用户消息更接近真人「想你了」的节奏
     idle_reference: Literal["user", "any"] = "user"
-    min_idle_hours: float = Field(default=6.0, ge=0.0)
-    max_daily_proactive: int = Field(default=2, ge=0)
+    min_idle_hours: float = Field(default=0.5, ge=0.0)
+    max_daily_proactive: int = Field(default=5, ge=0)
+    min_greeting_interval_minutes: float = Field(default=120, ge=0)
+    fallback_idle_hours: float = Field(default=8, gt=0)
+    failure_retry_minutes: float = Field(default=5, gt=0)
     # 模型判断本次不适合打扰（回复 SKIP）后，间隔多久才再次询问模型
-    skip_cooldown_minutes: float = Field(default=120.0, ge=0.0)
+    skip_cooldown_minutes: float = Field(default=30.0, ge=0.0)
     # 提醒超过约定时间多久仍未送达（例如机器人离线）就视为错过，改为一次性列出错过的提醒
     reminder_grace_minutes: float = Field(default=60.0, gt=0.0)
 

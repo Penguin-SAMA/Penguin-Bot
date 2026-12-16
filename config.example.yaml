@@ -228,11 +228,17 @@ proactive:
   # “沉默”按哪种消息计时：user=只看你发的消息（推荐，更像真人想念）；any=任何消息。
   idle_reference: "user"
   # 距离上次你发消息超过多少小时，才可能触发一次主动问候。
-  min_idle_hours: 6.0
+  min_idle_hours: 0.5
   # 每天最多主动发几次闲聊问候（不含日程提醒）。
-  max_daily_proactive: 2
+  max_daily_proactive: 5
+  # 两次主动问候至少相隔多少分钟，跨午夜仍生效。
+  min_greeting_interval_minutes: 120
+  # 连续多久无交流后跳过概率判定，仍遵守免打扰和模型决定。
+  fallback_idle_hours: 8
+  # 模型请求或明确投递失败后的重试间隔（分钟）。
+  failure_retry_minutes: 5
   # 模型判断本次不适合打扰后，间隔多少分钟再问一次模型。
-  skip_cooldown_minutes: 120
+  skip_cooldown_minutes: 30
   # 提醒超过约定时间多少分钟仍未送达（如机器人离线），就不再逐条提醒，
   # 改为汇总成一条“错过的提醒”。
   reminder_grace_minutes: 60

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
 from bot.onebot import QQBotServer
+from bot.onebot_transport import OneBotDeliveryUnknown
 from bot.schemas import LifePlan, LifePlanItem, LifeSummary, PersonalityDelta
 from tests.support import FakeNapCat, connect_napcat, fresh_dir, write_config, write_persona
 
@@ -117,6 +118,66 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         styles = {self.bot.reply_style(self.now) for _ in range(50)}
         self.assertTrue(styles.issubset({"one", "two", "burst", "tiny"}))
         self.assertIn("one", styles)
+
+    async def test_proactive_status_and_half_hour_boundary(self):
+        self.bot.config.proactive.enabled = True
+        self.bot.config.life.enabled = False
+        uid = self.bot.state_user_id(self.peer_id)
+        self.bot.memory.add_message(uid, "user", "先去忙了")
+        self.now += timedelta(minutes=29, seconds=59)
+        await self.peer.send_text("/主动状态")
+        self.assertIn("沉默时间不足", await self.peer.next_text(timeout=5))
+        scheduler = self.bot.proactive
+        self.assertEqual((await scheduler.tick_once(self.now, self.bot))["greetings_sent"], 0)
+        self.now += timedelta(seconds=1)
+        self.assertEqual((await scheduler.tick_once(self.now, self.bot))["greetings_sent"], 1)
+        self.assertEqual(await self.peer.next_text(timeout=5), "收到")
+        self.assertIn("发送间隔保护", self.bot._proactive_status(self.peer_id, self.now))
+        self.assertFalse(scheduler.greeting_due(str(self.peer_id), self.now + timedelta(minutes=119)))
+        self.assertTrue(scheduler.greeting_due(str(self.peer_id), self.now + timedelta(minutes=120)))
+
+    async def test_unknown_delivery_and_midnight_spacing(self):
+        cfg = self.bot.config.proactive
+        cfg.enabled = True
+        cfg.quiet_hours_start = cfg.quiet_hours_end = 0
+        scheduler = self.bot.proactive
+        uid = str(self.peer_id)
+        self.bot.memory.add_message(uid, "user", "你好")
+        self.bot.send_greeting = AsyncMock(side_effect=OneBotDeliveryUnknown())
+        await scheduler.tick_once(self.now + timedelta(hours=1), self.bot)
+        self.assertIn("投递结果未知", scheduler.blocker(uid, self.now + timedelta(hours=2), uid))
+        self.assertEqual(scheduler.daily_count(uid, self.now), 0)
+        late = self.now.replace(hour=23, minute=55)
+        scheduler.record_greeting_sent(uid, late)
+        self.assertFalse(scheduler.greeting_due(uid, late + timedelta(minutes=10)))
+        self.assertTrue(scheduler.greeting_due(uid, late + timedelta(minutes=120)))
+
+    async def test_failure_retries_without_random_draw_and_skip_cools_down(self):
+        self.bot.config.proactive.enabled = True
+        uid = self.bot.state_user_id(self.peer_id)
+        self.bot.memory.add_message(uid, "user", "先去忙了")
+        self.now = self.now.replace(hour=20, minute=30)
+        self.bot.life.ensure_day(self.now)
+        self.bot.life.rng = Mock()
+        self.bot.life.rng.random.return_value = 0.999
+        self.llm.chat.side_effect = [TimeoutError(), "SKIP", "收到"]
+
+        async def tick():
+            return await self.bot.proactive.tick_once(
+                self.now, self.bot, life_reason_provider=self.bot._life_reason, life_enabled=True,
+            )
+
+        await tick()  # 8 小时兜底
+        self.llm.chat.assert_awaited_once()
+        self.bot.config.proactive.fallback_idle_hours = 24
+        self.now += timedelta(minutes=4)
+        await tick()
+        self.llm.chat.assert_awaited_once()
+        self.now += timedelta(minutes=1)
+        await tick()
+        self.assertEqual(self.llm.chat.await_count, 2)
+        self.assertEqual(self.bot.proactive.skip_until(str(self.peer_id)), self.now + timedelta(minutes=30))
+        self.assertEqual(self.bot.proactive.daily_count(str(self.peer_id), self.now), 0)
 
     async def test_life_event_drives_proactive_message(self):
         self.bot.config.proactive.enabled = True

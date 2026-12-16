@@ -313,6 +313,33 @@ class SummaryTest(LifeTestBase):
 
 
 class ProactiveAndPromptTest(LifeTestBase):
+    def test_event_affection_and_increasing_idle_chance(self) -> None:
+        now = datetime(2026, 12, 7, 19, 30)
+        self._plan("2026-12-07", now, [])
+        snapshot = self.engine.snapshot(now)
+        self.engine.rng = Mock()
+        self.engine.config.proactive_chance_per_check = 0.05
+        self.engine._proactive_multiplier = Mock(return_value=1.0)
+
+        def decide(hours=0.5, **kwargs):
+            return self.engine.proactive_opportunity(
+                now, now - timedelta(hours=hours), sent_today=0, max_daily=5, min_idle_hours=0.5,
+                quiet=False, snapshot=snapshot, **kwargs,
+            )
+
+        self.engine.rng.random.return_value = 0.08
+        self.assertIsNone(decide())
+        self.assertIsNotNone(decide(3))
+        snapshot.last_completed = Mock(actual_end=now - timedelta(minutes=3), title="画画")
+        self.assertIn("画画", decide())
+        self.assertIsNone(decide(last_contact=now - timedelta(minutes=1)))
+        snapshot.last_completed = None
+        self.engine.rng.random.side_effect = [0.01, 0.99]
+        self.assertIn("想 TA", decide(mood=90, closeness=90))
+        self.assertIsNone(decide(hours=0.49))
+        snapshot.availability = "busy"
+        self.assertIsNone(decide(hours=10))
+
     def test_proactive_requires_awake_free_and_idle(self) -> None:
         now = datetime(2026, 12, 7, 19, 30)
         self._plan("2026-12-07", now, [])

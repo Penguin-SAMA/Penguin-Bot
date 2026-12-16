@@ -602,6 +602,9 @@ class QQBotServer:
         if cmd in {"/delete-data", "/confirm-delete"}:
             return await self._delete_data_command(user_id, uid, cmd, arg)
 
+        if cmd == "/proactive-status":
+            return self._proactive_status(user_id, self.now())
+
         if cmd == "/greetings":
             qq = str(user_id)
             if arg in {"开启", "on", "关闭", "off"}:
@@ -1407,29 +1410,63 @@ class QQBotServer:
             await self._deliver_model_reply(user_id, raw_reply, proactive=True, reply_style="one")
             return True
 
+    def _proactive_status(self, user_id: int, now: datetime) -> str:
+        uid, lookup = str(user_id), self.state_user_id(user_id)
+        cfg = self.config.proactive
+        blocked = self.proactive.blocker(uid, now, lookup, life=self.config.life.enabled)
+        if not self.is_connected():
+            blocked = "OneBot 未连接"
+        elif not blocked and self.personality.suppresses_proactive(lookup, now):
+            blocked = "生气中，暂停问候"
+        elif not blocked and self.config.life.enabled:
+            snapshot = self.life.snapshot(now)
+            if snapshot.asleep or snapshot.availability == "busy":
+                blocked = "角色正在睡觉" if snapshot.asleep else "角色正在忙"
+        last = self.proactive.idle_since(lookup)
+        sent = self.proactive.last_sent(uid)
+        recent = self.proactive.last_result.get(uid)
+        lines = [
+            f"主动问候：{blocked or '条件已满足，等待调度检查'}",
+            f"今日已发 {self.proactive.daily_count(uid, now)}/{cfg.max_daily_proactive} 条",
+            f"沉默门槛 {cfg.min_idle_hours * 60:g} 分钟，发送间隔 {cfg.min_greeting_interval_minutes:g} 分钟",
+            f"沉默计时起点：{last:%m-%d %H:%M:%S}" if last else "暂无计时记录",
+            f"上次主动发送：{sent:%m-%d %H:%M:%S}" if sent else "尚未主动发送",
+        ]
+        if recent:
+            lines.append(f"最近检查：{recent[0]:%H:%M:%S} {recent[1]}")
+        return "\n".join(lines)
+
     def _life_reason(self, user_id: int, now: datetime, sent_today: int) -> str | None:
         if not self.config.life.enabled:
             return None
         uid = str(user_id)
-        if not self.proactive.greetings_enabled(uid):
-            return None
-        skip_until = self.proactive.skip_until(uid)
-        if skip_until is not None and skip_until > now:
-            return None
         lookup_uid = self.state_user_id(user_id)
-        last_user = self.memory.get_last_user_message_time(lookup_uid)
-        return self.life.proactive_opportunity(
+        if self.proactive.blocker(uid, now, lookup_uid, life=True):
+            return None
+        snapshot = self.life.snapshot(now)
+        if snapshot.asleep or snapshot.availability == "busy":
+            self.proactive.note(uid, now, "角色正在睡觉" if snapshot.asleep else "角色正在忙")
+            return None
+        state = self._emotion_state(lookup_uid, now)
+        contact = self.memory.get_last_message_time(lookup_uid)
+        failed = self.proactive.retry_after_failure.get(uid)
+        reason = self.life.proactive_opportunity(
             now,
-            last_user,
+            self.proactive.idle_since(lookup_uid),
             sent_today=sent_today,
             max_daily=self.config.proactive.max_daily_proactive,
             min_idle_hours=self.config.proactive.min_idle_hours,
-            quiet=(
-                # 睡着时生活引擎本身不会主动问候；只有显式设置才叠加额外免打扰窗口。
-                not self.config.proactive.model_fields_set.isdisjoint({"quiet_hours_start", "quiet_hours_end"})
-                and self.proactive.is_quiet_hour(now.hour)
-            ),
+            quiet=False,  # 免打扰已由 blocker 统一判断
+            last_contact=contact,
+            fallback_hours=self.config.proactive.fallback_idle_hours,
+            mood=state.mood if state else 50,
+            closeness=state.closeness if state else 50,
+            retry=failed is not None and contact is not None and contact <= failed,
+            snapshot=snapshot,
         )
+        if not reason:
+            self.proactive.note(uid, now, "本轮未命中主动问候概率")
+        return reason
 
     async def _proactive_loop(self) -> None:
         while True:

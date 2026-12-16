@@ -1450,6 +1450,12 @@ class LifeEngine:
         max_daily: int,
         min_idle_hours: float,
         quiet: bool,
+        last_contact: datetime | None = None,
+        fallback_hours: float = 8,
+        mood: float = 50,
+        closeness: float = 50,
+        retry: bool = False,
+        snapshot: LifeSnapshot | None = None,
     ) -> str | None:
         if not self.config.enabled or quiet or sent_today >= max_daily:
             return None
@@ -1457,18 +1463,30 @@ class LifeEngine:
             return None
         if (now - last_user_message).total_seconds() < min_idle_hours * 3600:
             return None
-        snapshot = self.snapshot(now)
+        snapshot = snapshot or self.snapshot(now)
         if snapshot.asleep or snapshot.availability == "busy":
             return None
+        contact = max(last_user_message, last_contact or last_user_message)
+        silent_hours = (now - contact).total_seconds() / 3600
+        if silent_hours >= fallback_hours:
+            return "你和 TA 已经很久没聊天了，现在想主动问问 TA 的近况。"
         chance = self.config.proactive_chance_per_check * self._proactive_multiplier()
-        if self.rng.random() >= min(1.0, chance):
+        item = snapshot.last_completed
+        if item:
+            end = item.actual_end or item.planned_end
+            if contact < end <= now and now - end <= timedelta(minutes=30) and self.rng.random() < chance * 2:
+                return f"你刚做完「{item.title}」，想主动跟 TA 分享一点感受。"
+        affection = max(0.0, (mood + closeness - 100) / 100)
+        if affection and self.rng.random() < chance * affection:
+            return "你现在有点想 TA，想主动聊两句，关心一下 TA。"
+        # 等待越久，日常问候越容易触发。主动发过消息后重新累计。
+        boost = 1 + min(2.0, max(0.0, silent_hours - min_idle_hours) / 2)
+        if not retry and self.rng.random() >= min(1.0, chance * boost):
             return None
-        if snapshot.last_completed is not None and now - snapshot.last_completed.planned_end <= timedelta(hours=2):
-            reason = f"刚做完「{snapshot.last_completed.title}」"
-        elif snapshot.current is not None:
+        if snapshot.current is not None:
             reason = f"正在「{snapshot.current.title}」"
         else:
-            reason = "现在闲着"
+            reason = "闲着"
         return f"你现在{reason}，想主动给 TA 发条消息，随口聊聊。"
 
     # -------------------- 维护 --------------------
