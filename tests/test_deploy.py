@@ -227,6 +227,14 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(deploy.setup(), 0)
         download.assert_not_called()
 
+    def test_manual_update_syncs_defaults_only_after_success(self):
+        sync = self.override(deploy, "_sync_installed_defaults", Mock())
+        for status in ("updated", "recovered", "up-to-date", "skipped", "error"):
+            with self.subTest(status=status), patch.object(deploy, "maybe_update", return_value=status):
+                sync.reset_mock()
+                deploy._dispatch("update")
+                self.assertEqual(sync.called, status in {"updated", "recovered", "up-to-date"})
+
     def test_maybe_update_reports_and_installs_requirements(self):
         result = UpdateResult("updated", "已更新 aaaaaaaa → bbbbbbbb", "a" * 40, "b" * 40, requirements_changed=True)
         self.override(deploy, "check_and_update", Mock(return_value=result))

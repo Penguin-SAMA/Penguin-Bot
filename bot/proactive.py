@@ -105,8 +105,6 @@ class ProactiveScheduler:
         explicit = self.config.model_fields_set.intersection({"quiet_hours_start", "quiet_hours_end"})
         if (not life or explicit) and self.is_quiet_hour(now.hour):
             return f"免打扰至 {self.config.quiet_hours_end:02d}:00"
-        if self.daily_count(uid, now) >= self.config.max_daily_proactive:
-            return "今日已达上限"
         last_time = self.idle_since(lookup_user)
         if last_time is None:
             return "尚无聊天记录，请先发一条普通消息"
@@ -170,7 +168,7 @@ class ProactiveScheduler:
         now: datetime,
         target: ProactiveTarget,
         *,
-        life_reason_provider: Callable[[int, datetime, int], str | None] | None = None,
+        life_reason_provider: Callable[[int, datetime], str | None] | None = None,
         life_enabled: bool = False,
         greeting_allowed: Callable[[int], bool] | None = None,
     ) -> dict[str, int]:
@@ -230,7 +228,7 @@ class ProactiveScheduler:
             reason = None
             try:
                 if life_enabled and life_reason_provider is not None:
-                    reason = life_reason_provider(owner, now, self.daily_count(uid, now))
+                    reason = life_reason_provider(owner, now)
                     if reason is None:
                         continue
                 self.retry_after_failure.pop(uid, None)

@@ -1427,7 +1427,7 @@ class QQBotServer:
         recent = self.proactive.last_result.get(uid)
         lines = [
             f"主动问候：{blocked or '条件已满足，等待调度检查'}",
-            f"今日已发 {self.proactive.daily_count(uid, now)}/{cfg.max_daily_proactive} 条",
+            f"今日已发 {self.proactive.daily_count(uid, now)} 条（不限次数）",
             f"沉默门槛 {cfg.min_idle_hours * 60:g} 分钟，发送间隔 {cfg.min_greeting_interval_minutes:g} 分钟",
             f"沉默计时起点：{last:%m-%d %H:%M:%S}" if last else "暂无计时记录",
             f"上次主动发送：{sent:%m-%d %H:%M:%S}" if sent else "尚未主动发送",
@@ -1436,7 +1436,7 @@ class QQBotServer:
             lines.append(f"最近检查：{recent[0]:%H:%M:%S} {recent[1]}")
         return "\n".join(lines)
 
-    def _life_reason(self, user_id: int, now: datetime, sent_today: int) -> str | None:
+    def _life_reason(self, user_id: int, now: datetime) -> str | None:
         if not self.config.life.enabled:
             return None
         uid = str(user_id)
@@ -1453,8 +1453,6 @@ class QQBotServer:
         reason = self.life.proactive_opportunity(
             now,
             self.proactive.idle_since(lookup_uid),
-            sent_today=sent_today,
-            max_daily=self.config.proactive.max_daily_proactive,
             min_idle_hours=self.config.proactive.min_idle_hours,
             quiet=False,  # 免打扰已由 blocker 统一判断
             last_contact=contact,

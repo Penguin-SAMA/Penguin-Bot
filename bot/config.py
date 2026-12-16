@@ -213,7 +213,8 @@ class ProactiveConfig(_Section):
     # 「沉默」按用户消息还是任意消息计时；用户消息更接近真人「想你了」的节奏
     idle_reference: Literal["user", "any"] = "user"
     min_idle_hours: float = Field(default=0.5, ge=0.0)
-    max_daily_proactive: int = Field(default=5, ge=0)
+    # 兼容旧配置，已取消每日上限。
+    max_daily_proactive: int | None = Field(default=None, exclude=True)
     min_greeting_interval_minutes: float = Field(default=120, ge=0)
     fallback_idle_hours: float = Field(default=8, gt=0)
     failure_retry_minutes: float = Field(default=5, gt=0)

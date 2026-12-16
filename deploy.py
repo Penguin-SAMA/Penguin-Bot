@@ -1350,6 +1350,20 @@ def _stop_process(process: subprocess.Popen) -> None:
         process.wait(timeout=5)
 
 
+def _sync_installed_defaults() -> None:
+    """更新后用新版本和项目依赖同步配置，避免复用已导入的旧模块。"""
+    if not CONFIG_PATH.is_file():
+        return
+    python = VENV_PYTHON if VENV_PYTHON.is_file() else sys.executable
+    try:
+        result = subprocess.run([str(python), "-m", "bot.config_migration"], cwd=ROOT)
+        if result.returncode == 0:
+            return
+    except OSError:
+        pass
+    notice("  配置同步未完成，将在下次启动时重试。")
+
+
 def maybe_update() -> str:
     """普通离线/更新失败可以启动旧版本，未完成恢复则不允许启动。"""
     section("检查更新")
@@ -1379,6 +1393,11 @@ def run_both(*, no_llbot: bool = False) -> None:
         if maybe_update() in {"updated", "recovered"}:
             flags = ["--no-llbot"] if no_llbot else []
             os.execv(sys.executable, [sys.executable, str(ROOT / "deploy.py"), "run", "--no-update", *flags])
+    if CONFIG_PATH.is_file() and read_status(RUN_STATUS_PATH) is None:
+        # 协议端、语音服务和机器人必须读取同一版配置。
+        from bot.config_migration import sync_defaults
+
+        sync_defaults(CONFIG_PATH.parent)
     ensure_desktop_shortcut()
     try:
         if not no_llbot and (llbot := start_llbot()) is not None:
@@ -1705,7 +1724,11 @@ def ensure_desktop_shortcut() -> Path | None:
 
 
 def _finish_setup(*, no_llbot: bool = False, force: bool = False) -> int:
+    from bot.config_migration import sync_defaults
+
+    fresh = not CONFIG_PATH.exists()
     configure()
+    sync_defaults(CONFIG_PATH.parent, fresh=fresh)
     if not no_llbot:
         install_llbot(force=True) if force else install_llbot()
     code = doctor(no_llbot=True) if no_llbot else doctor()
@@ -1760,7 +1783,10 @@ def _dispatch(command: str, *, extra=(), no_llbot=False, force=False, force_mode
     if command == "_finish_setup":
         return _finish_setup(no_llbot=no_llbot, force=force)
     if command == "update":
-        return int(maybe_update() in {"error", "unavailable"})
+        status = maybe_update()
+        if status in {"updated", "recovered", "up-to-date"}:
+            _sync_installed_defaults()
+        return int(status in {"error", "unavailable"})
     if command == "run":
         run_both(no_llbot=no_llbot)
     elif command == "doctor":

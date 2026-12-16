@@ -383,9 +383,9 @@ class ProactiveTest(unittest.TestCase):
             self.assertFalse(scheduler.greeting_due(uid, day + timedelta(minutes=119)))
             self.assertTrue(scheduler.greeting_due(uid, day + timedelta(minutes=120)))
 
-            # 发送成功后达到每日上限，次日恢复
+            # 即使旧配置设为每天 1 条，间隔结束后仍可继续问候
             scheduler.record_greeting_sent(uid, day + timedelta(minutes=120))
-            self.assertFalse(scheduler.greeting_due(uid, day + timedelta(hours=5)))
+            self.assertTrue(scheduler.greeting_due(uid, day + timedelta(hours=5)))
             self.assertTrue(scheduler.greeting_due(uid, datetime(2026, 11, 30, 10, 0)))
         finally:
             store.close()

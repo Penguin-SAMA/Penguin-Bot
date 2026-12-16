@@ -323,7 +323,7 @@ class ProactiveAndPromptTest(LifeTestBase):
 
         def decide(hours=0.5, **kwargs):
             return self.engine.proactive_opportunity(
-                now, now - timedelta(hours=hours), sent_today=0, max_daily=5, min_idle_hours=0.5,
+                now, now - timedelta(hours=hours), min_idle_hours=0.5,
                 quiet=False, snapshot=snapshot, **kwargs,
             )
 
@@ -346,16 +346,16 @@ class ProactiveAndPromptTest(LifeTestBase):
         self.engine.rng = Mock()
         self.engine.rng.random.return_value = 0.0
         reason = self.engine.proactive_opportunity(
-            now, now - timedelta(hours=8), sent_today=0, max_daily=2, min_idle_hours=6, quiet=False,
+            now, now - timedelta(hours=8), min_idle_hours=6, quiet=False,
         )
         self.assertIsNotNone(reason)
         self.assertIn("现在", reason or "")
         self.assertIsNone(self.engine.proactive_opportunity(
-            now, now - timedelta(hours=8), sent_today=2, max_daily=2, min_idle_hours=6, quiet=False,
+            now, now - timedelta(hours=8), min_idle_hours=6, quiet=True,
         ))
         self.assertIsNone(self.engine.proactive_opportunity(
             datetime(2026, 12, 7, 23, 30), now - timedelta(hours=8),
-            sent_today=0, max_daily=2, min_idle_hours=6, quiet=False,
+            min_idle_hours=6, quiet=False,
         ))
 
     def test_prompt_contains_routine_and_style_instruction(self) -> None:

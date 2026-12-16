@@ -477,7 +477,7 @@ restedness = clamp(
 
 ### 9.2 主动消息
 
-保留现有 `ProactiveScheduler` 的提醒、每日上限、免打扰、冷却；把「沉默问候」升级为「生活机会」：
+保留现有 `ProactiveScheduler` 的提醒、发送间隔、免打扰、冷却；把「沉默问候」升级为「生活机会」：
 
 ```text
 机会 = 醒了 + 不在免打扰 + 今天还没到上限
@@ -578,7 +578,7 @@ restedness = clamp(
 7. 状态机：计划/总结幂等；失败重试与兜底；人设切换丢弃。
 8. 快照：asleep/busy/free/current item。
 9. Prompt：作息段存在、生活上下文 ≤ 2 行、不包含「汇报行程」诱导。
-10. 主动消息机会：睡眠/免打扰/忙碌/用户刚聊 → false；空闲 + 超时 → true；每日上限。
+10. 主动消息机会：睡眠/免打扰/忙碌/用户刚聊 → false；空闲 + 超时 → true；每日次数仅统计，不设上限。
 11. 回复风格采样：固定种子下的分布；极短风格生成。
 12. 人设包 round-trip：`dump_persona_yaml` 保留 `routine/temperament`，`validate` 通过。
 13. 删除：`/删除数据` 覆盖 life 表与衍生日记。

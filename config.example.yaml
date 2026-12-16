@@ -229,8 +229,6 @@ proactive:
   idle_reference: "user"
   # 距离上次你发消息超过多少小时，才可能触发一次主动问候。
   min_idle_hours: 0.5
-  # 每天最多主动发几次闲聊问候（不含日程提醒）。
-  max_daily_proactive: 5
   # 两次主动问候至少相隔多少分钟，跨午夜仍生效。
   min_greeting_interval_minutes: 120
   # 连续多久无交流后跳过概率判定，仍遵守免打扰和模型决定。

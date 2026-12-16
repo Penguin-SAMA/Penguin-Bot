@@ -179,6 +179,21 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.proactive.skip_until(str(self.peer_id)), self.now + timedelta(minutes=30))
         self.assertEqual(self.bot.proactive.daily_count(str(self.peer_id), self.now), 0)
 
+    async def test_life_greeting_after_five_sent_today(self):
+        self.bot.config.proactive.enabled = True
+        self.bot.config.proactive.max_daily_proactive = 5  # 旧版配置
+        uid = str(self.peer_id)
+        self.bot.memory.add_message(self.bot.state_user_id(self.peer_id), "user", "先去忙了")
+        for hour in (10, 12, 14, 16, 18):
+            self.bot.proactive.record_greeting_sent(uid, self.now.replace(hour=hour, minute=30))
+        self.now = self.now.replace(hour=20, minute=30)
+        stats = await self.bot.proactive.tick_once(
+            self.now, self.bot, life_reason_provider=self.bot._life_reason, life_enabled=True,
+        )
+        self.assertEqual(stats["greetings_sent"], 1)
+        self.assertEqual(await self.peer.next_text(timeout=5), "收到")
+        self.assertIn("今日已发 6 条（不限次数）", self.bot._proactive_status(self.peer_id, self.now))
+
     async def test_life_event_drives_proactive_message(self):
         self.bot.config.proactive.enabled = True
         self.bot.config.proactive.quiet_hours_start = 0
@@ -186,7 +201,7 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         uid = self.bot.state_user_id(self.peer_id)
         self.bot.memory.add_message(uid, "user", "我去忙了")
         busy = self.now.replace(hour=19, minute=30)
-        self.assertIsNone(self.bot._life_reason(self.peer_id, busy, 0))  # 示例人设正在做饭
+        self.assertIsNone(self.bot._life_reason(self.peer_id, busy))  # 示例人设正在做饭
         now = self.now = busy + timedelta(hours=1)
         self.bot.life.rng = random.Random(0)
         self.bot.life.ensure_day(now)
@@ -226,11 +241,11 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bot.life.snapshot(self.now).asleep)
         self.assertFalse(self.bot._in_deep_sleep())
         self.assertGreater(self.bot._emotion_state("awake", self.now).energy, 40)
-        self.assertIsNotNone(self.bot._life_reason(self.peer_id, self.now, 0))
+        self.assertIsNotNone(self.bot._life_reason(self.peer_id, self.now))
 
         self.bot.config.proactive.quiet_hours_start = 23
         self.bot.config.proactive.quiet_hours_end = 8
-        self.assertIsNone(self.bot._life_reason(self.peer_id, self.now, 0))
+        self.assertIsNone(self.bot._life_reason(self.peer_id, self.now))
         self.assertFalse(self.bot._in_deep_sleep())
         self.bot.config.proactive.quiet_hours_start = self.bot.config.proactive.quiet_hours_end = 0
 
@@ -238,7 +253,7 @@ class LifeRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bot.life.snapshot(self.now).asleep)
         self.assertTrue(self.bot._in_deep_sleep())
         self.assertLess(self.bot._emotion_state("asleep", self.now).energy, 40)
-        self.assertIsNone(self.bot._life_reason(self.peer_id, self.now, 0))
+        self.assertIsNone(self.bot._life_reason(self.peer_id, self.now))
 
         self.bot.config.life.deep_sleep_enabled = False
         self.assertFalse(self.bot._in_deep_sleep())

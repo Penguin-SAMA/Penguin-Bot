@@ -41,6 +41,7 @@ import asyncio  # noqa: E402
 import logging  # noqa: E402
 
 from bot.onebot import QQBotServer  # noqa: E402
+from bot.config_migration import sync_defaults  # noqa: E402
 from bot.persona_pack import pack_runtime_session  # noqa: E402
 from bot.run_status import STATUS_ENV, STATUS_RELATIVE_PATH, write_status  # noqa: E402
 
@@ -67,6 +68,7 @@ def main() -> None:
         write_status(status_path, host=host, port=port, onebot_connected=connected)
 
     with pack_runtime_session(ROOT / "data"):
+        sync_defaults(ROOT)
         server = QQBotServer(config_path=config_path, persona_path=ROOT / "persona.yaml", on_status=publish)
         try:
             asyncio.run(server.serve_forever())

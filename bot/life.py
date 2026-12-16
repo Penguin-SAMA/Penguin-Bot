@@ -1446,8 +1446,6 @@ class LifeEngine:
         now: datetime,
         last_user_message: datetime | None,
         *,
-        sent_today: int,
-        max_daily: int,
         min_idle_hours: float,
         quiet: bool,
         last_contact: datetime | None = None,
@@ -1457,7 +1455,7 @@ class LifeEngine:
         retry: bool = False,
         snapshot: LifeSnapshot | None = None,
     ) -> str | None:
-        if not self.config.enabled or quiet or sent_today >= max_daily:
+        if not self.config.enabled or quiet:
             return None
         if last_user_message is None:
             return None
